@@ -1073,7 +1073,8 @@ A manual clock stands still between advances. Messages posted a minute apart in 
 same date, and anything that counts by dates, such as a rate window, sees no time pass.
 
 A running clock keeps moving instead. With `clock: { offset: milliseconds }`, the server's time is
-real time plus the offset; `{ offset: 0 }` starts on real time. `advanceTime(ms)` adds `ms` to the
+real time plus the offset; `{ offset: 0 }` starts on real time, and a negative offset starts in the
+past. `advanceTime(ms)` adds `ms` to the
 offset, so time jumps forward, and it keeps moving between jumps. `getClock()` then returns `{ mode:
 "running", now, offset, scheduled }`:
 
@@ -1608,7 +1609,7 @@ the server.
 | `--ui`               | off             | Serve the [chat viewer](#watch-the-chats-in-a-browser). |
 | `--record-dir`       | none            | Where [recordings](#record-a-scenario) are written.     |
 | `--clock-now`        | real time       | A [manual clock](#time): Unix ms or an ISO date.        |
-| `--clock-offset`     | real time       | A [running clock](#time): real time plus ms.            |
+| `--clock-offset`     | real time       | A [running clock](#time): real time plus ms (may be negative). |
 | `--clock-webhook`    | none            | Where clock changes go, as with `clockWebhook`.         |
 
 These are all the flags; there is no `--help`. Without `--token` it prints its usage line, and an
