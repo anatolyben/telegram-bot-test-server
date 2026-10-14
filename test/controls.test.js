@@ -909,8 +909,24 @@ it("keeps a running clock on real time plus the offset advanceTime adds, and dat
     startTestServer({ botToken: TOKEN, clock: { now: 0, offset: 0 } }),
   ).rejects.toThrow("clock takes now or offset, not both");
   await expect(
-    startTestServer({ botToken: TOKEN, clock: { offset: -1 } }),
-  ).rejects.toThrow("clock.offset must be non-negative milliseconds");
+    startTestServer({ botToken: TOKEN, clock: { offset: 0.5 } }),
+  ).rejects.toThrow("clock.offset must be whole milliseconds");
+});
+
+it("starts a running clock in the past with a negative offset, and dates messages there", async () => {
+  const DAY = 86_400_000;
+  const { fake, user } = await setup({ clock: { offset: -31 * DAY } });
+  const before = Date.now();
+  const old = await fake.post(CHAT, user, "a month ago");
+  const after = Date.now();
+  const { date } = (await fake.getMessage(CHAT, old)).message;
+  expect(date).toBeGreaterThanOrEqual(Math.floor((before - 31 * DAY) / 1000));
+  expect(date).toBeLessThanOrEqual(Math.floor((after - 31 * DAY) / 1000));
+  await fake.advanceTime(31 * DAY);
+  const now = await fake.post(CHAT, user, "today");
+  expect((await fake.getMessage(CHAT, now)).message.date).toBeGreaterThanOrEqual(
+    Math.floor(before / 1000),
+  );
 });
 
 it("ends a restriction on a running clock when advanceTime jumps past it, or when real time reaches it", async () => {

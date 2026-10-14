@@ -90,7 +90,7 @@ if (values["clock-now"] !== undefined) {
 }
 if (values["clock-offset"] !== undefined) {
   if (clock) fail("give --clock-now or --clock-offset, not both");
-  if (!/^\d+$/.test(values["clock-offset"])) {
+  if (!/^-?\d+$/.test(values["clock-offset"])) {
     fail("--clock-offset takes milliseconds");
   }
   clock = { offset: Number(values["clock-offset"]) };

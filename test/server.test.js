@@ -1403,6 +1403,11 @@ describe("command line", () => {
       mode: "running",
       offset: 60000,
     });
+    const past = await runCli(["--clock-offset=-60000"]);
+    expect(await clockAt(past.origin)).toMatchObject({
+      mode: "running",
+      offset: -60000,
+    });
   });
 
   it("refuses a clock flag it cannot read", async () => {
