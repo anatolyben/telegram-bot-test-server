@@ -12,6 +12,7 @@ import {
   revokedBy,
   visibleTo,
 } from "./views.js";
+import { richMessageText } from "../rich.js";
 
 // The parameters a call shows: what it asked for, never a secret, a raw
 // body or an upload. Every can_* right is kept too.
@@ -30,6 +31,10 @@ const CALL_PARAMS = new Set([
   "only_if_banned",
   "text",
   "caption",
+  "rich_message",
+  "draft_id",
+  "can_stop",
+  "keep_on_stop",
   "parse_mode",
   "callback_query_id",
   "show_alert",
@@ -171,7 +176,17 @@ function imageIds(message) {
     largest(message.live_photo?.photo),
     largest(message.reply_to_message?.photo),
     largest(message.external_reply?.photo),
+    ...richImageIds(message.rich_message?.blocks),
   ].filter(Boolean);
+}
+
+/** The file_ids of the photos in a rich message's blocks. */
+function richImageIds(blocks = []) {
+  return blocks.flatMap((block) => [
+    block.photo?.at(-1)?.file_id,
+    ...richImageIds(block.blocks),
+    ...(block.items ?? []).flatMap((item) => richImageIds(item.blocks)),
+  ]);
 }
 
 /** A whole number given as a number or as its digits, else null. */
@@ -187,6 +202,14 @@ function shortText(value) {
   if (typeof value !== "string") return value;
   const chars = Array.from(value);
   return chars.length > 200 ? `${chars.slice(0, 200).join("")}…` : value;
+}
+
+/** What a call's rich_message says: its Markdown, its HTML, or its blocks. */
+function richParam(value) {
+  if (value === null || typeof value !== "object") return shortText(value);
+  return shortText(
+    value.markdown ?? value.html ?? JSON.stringify(value.blocks ?? value),
+  );
 }
 
 /**
@@ -328,6 +351,8 @@ export function createUiState(model) {
    * bot's change of only its keyboard, which Telegram's apps do not mark as
    * edited (the message's edit_hide), though the bot gets its edit_date.
    * `reactions`: its reactions now (reactionsOf), when it has any.
+   * `rich_text`: the characters of its rich message, and `quoted_text` those
+   * of the rich message it replies to or pins.
    */
   function messageItem(chat, entry) {
     const { message } = entry;
@@ -336,11 +361,17 @@ export function createUiState(model) {
       quoted.chat?.id === chat.id &&
       chat.messages.get(quoted.message_id)?.deleted === true;
     const reactions = reactionsOf(entry.reactions);
+    const quoted = (message.reply_to_message ?? message.pinned_message)
+      ?.rich_message;
     return {
       kind: "message",
       ...model.messageLogEntry(entry),
       reply_deleted: deletedIn(message.reply_to_message),
       pinned_deleted: deletedIn(message.pinned_message),
+      ...(message.rich_message
+        ? { rich_text: richMessageText(message.rich_message) }
+        : {}),
+      ...(quoted ? { quoted_text: richMessageText(quoted) } : {}),
       ...(entry.editHidden ? { edit_hidden: true } : {}),
       ...(reactions.length ? { reactions } : {}),
     };
@@ -797,7 +828,11 @@ export function createUiState(model) {
     for (const [name, value] of Object.entries(raw)) {
       if (CALL_PARAMS.has(name) || name.startsWith("can_")) {
         params[name] =
-          name === "text" || name === "caption" ? shortText(value) : value;
+          name === "text" || name === "caption"
+            ? shortText(value)
+            : name === "rich_message"
+              ? richParam(value)
+              : value;
       }
     }
     const method = String(call.method);
@@ -1096,7 +1131,16 @@ export function createUiState(model) {
         };
       });
     }
-    return pageJson(target, window, as, calls, read.membersLimit);
+    const page = pageJson(target, window, as, calls, read.membersLimit);
+    // What the bot is still writing to the person (index.js sendDraft).
+    const draft =
+      target.kind === "private" && target.chat
+        ? model.draft(target.chat)
+        : null;
+    if (!draft) return page;
+    const { requestId, ...shown } = structuredClone(draft);
+    Object.assign(page.files, filesTable(imageIds(shown).filter(Boolean)));
+    return { ...page, draft: { ...shown, request_id: requestId } };
   }
 
   /**

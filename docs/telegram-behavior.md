@@ -42,6 +42,9 @@ byte identical.
   [dates and explicit entities](#dates-and-explicit-entities),
   [replies and quotes](#replies-and-quotes), [link previews](#link-previews),
   [uploaded documents](#uploaded-documents)
+- [Rich messages](#rich-messages): [Markdown and HTML](#markdown-and-html),
+  [rich media](#rich-media), [rich message limits](#rich-message-limits),
+  [editing and replying](#editing-and-replying), [drafts](#drafts)
 - [Requests and updates](#requests-and-updates): [parameters](#parameters),
   [update delivery](#update-delivery), [redelivery](#redelivery)
 
@@ -586,7 +589,8 @@ inline keyboard, after which its buttons can no longer be pressed. As in TDLib's
 forward, and a message sent with a reply keyboard, `remove_keyboard` or `force_reply`, can't be
 edited either, nor can its poll be stopped. Editing a message the bot can't edit fails with
 `message can't be edited`, or `message media can't be edited` from `editMessageMedia`.
-`editMessageText` needs a text message (`there is no text in the message to edit`), and
+`editMessageText` needs a text or [rich](#editing-and-replying) message
+(`there is no text in the message to edit`), and
 `editMessageCaption` a photo, video, animation, audio, document or voice message
 (`there is no caption in the message to edit`); `editMessageMedia` replaces a photo, live photo,
 video, animation, audio, document or text. A sticker, video note, location, contact or dice only has
@@ -948,6 +952,83 @@ the defaults, kept as Telegram keeps them: `is_disabled` only when the text has 
 Uploaded documents preserve their original filename and MIME type when reused by `file_id`
 ([Document](https://core.telegram.org/bots/api#document)).
 
+## Rich messages
+
+`sendRichMessage` and `rich_message` in `editMessageText` and `editEphemeralMessageText` take an
+[InputRichMessage](https://core.telegram.org/bots/api#inputrichmessage): `blocks`, or else
+`markdown`, or else `html`. The message carries `rich_message` with the blocks Telegram makes of it,
+and no `text`. The fields are read with the request, as `Client.cpp` `get_input_rich_message` reads
+them; what TDLib and Telegram's server check comes after the chat. A rich message's own buttons, in
+its rows and in its text, are pressed, opened and waited for like an inline keyboard's, and come
+before the keyboard's when a URL button is named by its index. A `contains` or `matches` wait reads
+its characters, each piece of a block on a line of its own.
+
+Some cases have an answer no source gives. They get the 404 of a method Telegram does not know, and
+`getCalls().unimplemented` names them: a `thinking` block outside a draft, a `tg-button` of an
+unknown type, a `tg://photo?id=` link whose id is not in `media`, a file that is no kind of block,
+a `quote` of a rich message, and a rich edit of an ephemeral media message.
+
+### Markdown and HTML
+
+Both are parsed as [Rich Markdown](https://core.telegram.org/bots/api#rich-markdown-style) and
+[Rich HTML](https://core.telegram.org/bots/api#rich-html-style) describe. Where the description
+leaves room, Markdown follows what Telegram answered to 197 messages that
+[LibreFang](https://github.com/librefang/librefang) recorded against the real Bot API; the tests
+check every one. They show, for example, that `||`, `==` and `~~` pair from left to right on the
+source, whatever is between, that adjacent spans of one style become one, and that styles nest in a
+fixed order however they were written. Links, mentions, hashtags and the like are found in the text
+unless `skip_entity_detection` is set.
+
+Unverified: where a footnote's definition stands and how it looks (here a paragraph with a
+`reference`), and Markdown that neither the description nor the recordings cover, which is read as
+CommonMark reads it.
+
+### Rich media
+
+A block's media is an upload, a `file_id` or a URL, and so is each entry of `media`. Markdown and
+HTML name one with a URL or a `tg://photo?id=`, `tg://video?id=`, `tg://audio?id=` or
+`tg://document?id=` link. This server fetches nothing: a URL becomes a one-byte file. Unverified:
+the kind of such a file, which Telegram takes from the type its fetch finds and this server from the
+URL's extension, or else from the tag. Telegram's refusal of a URL it cannot fetch
+(`RICH_MESSAGE_PHOTO_NO_MEDIA_FOUND`) can be made with `failNext`.
+
+A restricted bot needs `can_send_messages` and the right to send each kind of media in the message,
+or gets `not enough rights to send the rich message to the chat` (TDLib `RichMessage::can_send`).
+
+### Rich message limits
+
+[Telegram's limits](https://core.telegram.org/bots/api#rich-message-limits) are 32,768 characters,
+500 blocks, 16 levels of nesting, 50 media and 20 table columns. Past them a message fails with
+`RICH_MESSAGE_TEXT_TOO_LONG`, `RICH_MESSAGE_BLOCKS_TOO_MANY`, `RICH_MESSAGE_DEPTH_INVALID`,
+`RICH_MESSAGE_MEDIA_TOO_MANY` and `RICH_MESSAGE_TABLE_COLS_TOO_MANY`; one that shows nothing fails
+with `RICH_MESSAGE_EMPTY`. A list counts one block for each item. About 4,387 styles and links in
+one paragraph are too many (`RICH_MESSAGE_TOO_LARGE`). Telegram does not document these errors:
+they and the last number are what others report from the real Bot API. Unverified: which error comes
+first when a message breaks several limits, and that each table row counts as a block.
+
+### Editing and replying
+
+An edit replaces the whole message: a text message becomes a rich one and back, and nothing of the
+old content stays. An edit that changes nothing fails with `message is not modified`. A forward and
+a copy keep the rich message. A reply carries it in `reply_to_message`; a reply from another chat
+shows it only in the quote (TDLib `RepliedMessageInfo`), which this server leaves out and reports.
+
+### Drafts
+
+`sendMessageDraft` and `sendRichMessageDraft` show the user a message the bot is still writing. It
+is no message: it takes no `message_id` and reaches no message log. It stays for 30 seconds from its
+last change on the server's clock, or until the bot sends a message to the chat. `getDraft` reads
+it. An empty text shows "Thinking…", and only a draft may have a `thinking` block. A draft takes
+files Telegram already has (`new files can't be uploaded using the method`). Outside a private chat
+it fails with [`TEXTDRAFT_PEER_INVALID`](https://core.telegram.org/method/messages.setTyping).
+
+With `can_stop` the user has a Stop button, which `stopDraft` presses. The bot gets
+[`stopped_message_generation`](https://core.telegram.org/bots/api#messagegenerationstopped), and the
+draft goes, or stays for the rest of its time with `keep_on_stop`. Unverified: what Telegram does
+with later changes to a stopped draft; here the bot is answered `true` and the user sees none of
+them. The answer to a `draft_id` of 0, which must not be 0, is not documented, so it gets the 404
+above.
+
 ## Requests and updates
 
 ### Parameters
@@ -972,7 +1053,8 @@ Each bot has its own update queue, as on Telegram, where
 [Telegram's Bot API server](https://github.com/tdlib/telegram-bot-api) settles what the docs leave
 out. Its updates are numbered in sequence, so two bots can get the same `update_id`. An update stays
 pending until the bot confirms it: with a `getUpdates` offset, or by answering it from its webhook
-with a 2XX status. A pending update expires a day after it happened, and a button press after 150
+with a 2XX status. A pending update expires a day after it happened, and a button press or a
+stopped draft after 150
 seconds.
 
 - **Webhook requests** carry only the headers Telegram sends: `Host`, `Authorization` when the URL

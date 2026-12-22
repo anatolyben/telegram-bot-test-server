@@ -33,6 +33,15 @@ import {
   givenEntities,
   isEmptyText,
 } from "./formatting.js";
+import {
+  readRichMessage,
+  RichMessageError,
+  richMessageButtons,
+  richMessageMedia,
+  richMessageText,
+  richTextString,
+  UnsettledRichCase,
+} from "./rich.js";
 import { lookup } from "node:dns/promises";
 import http from "node:http";
 import https from "node:https";
@@ -237,7 +246,11 @@ const OBJECT_PARAMS = new Set([
   "entities",
   "caption_entities",
   "reaction",
+  "rich_message",
 ]);
+// How long a message draft stays on the user's screen
+// (https://core.telegram.org/bots/api#sendmessagedraft).
+const DRAFT_MS = 30_000;
 
 // The administrator rights promoteChatMember sets, in the order Telegram's
 // Bot API server writes them (json_store_administrator_rights).
@@ -401,6 +414,26 @@ const FILE_TYPES = Object.freeze({
 // every other kind may stand in for any other (FileManager::check_input_file_id).
 const PHOTO_KINDS = new Set(["photo", "chat_photo"]);
 
+// The kind of file a rich message's media URL gives, by its extension
+// (https://core.telegram.org/bots/api#rich-html-style, where the kinds and
+// the files they are shown with are listed).
+const RICH_MEDIA_EXTENSIONS = Object.freeze({
+  jpg: "photo",
+  jpeg: "photo",
+  png: "photo",
+  webp: "photo",
+  gif: "animation",
+  mp4: "video",
+  mov: "video",
+  mp3: "audio",
+  m4a: "audio",
+  ogg: "voice",
+  oga: "voice",
+  opus: "voice",
+  pdf: "document",
+  zip: "document",
+});
+
 // The fields of a Bot API payload that hold a file_id, which differs per bot.
 const FILE_ID_FIELDS = new Set(["file_id", "small_file_id", "big_file_id"]);
 
@@ -433,6 +466,7 @@ const CHANNEL_UPDATES = Object.freeze({
 // so they come first.
 const CONTENT_FIELDS = Object.freeze([
   "text",
+  "rich_message",
   "animation",
   "audio",
   "document",
@@ -454,9 +488,14 @@ const CAPTIONED_CONTENT = Object.freeze([
 ]);
 // Content a bot can edit (TDLib is_editable_message_content), and what
 // editMessageMedia can replace (can_edit_message_media).
-const EDITABLE_CONTENT = Object.freeze(["text", ...CAPTIONED_CONTENT]);
+const EDITABLE_CONTENT = Object.freeze([
+  "text",
+  "rich_message",
+  ...CAPTIONED_CONTENT,
+]);
 const MEDIA_EDITABLE_CONTENT = Object.freeze([
   "text",
+  "rich_message",
   "photo",
   "video",
   "animation",
@@ -709,6 +748,25 @@ function numberParam(value, fallback) {
   return value != null && value !== "" && Number.isFinite(number)
     ? number
     : fallback;
+}
+
+/**
+ * TDLib's reason for a refusal as the Bot API server words it after "Bad
+ * Request: ": its first letter small, unless the second is a capital too
+ * (Client.cpp fail_query_with_error).
+ */
+function lowerFirst(reason) {
+  return /^[A-Z](?![A-Z])/.test(reason)
+    ? reason[0].toLowerCase() + reason.slice(1)
+    : reason;
+}
+
+/** A message's buttons, top to bottom: a rich message's own come first. */
+function messageButtons(message) {
+  return [
+    ...richMessageButtons(message.rich_message),
+    ...(message.reply_markup?.inline_keyboard?.flat() ?? []),
+  ];
 }
 
 /** The field that gives an inline keyboard button its action, if any. */
@@ -2622,7 +2680,7 @@ export async function startTestServer({
   }
 
   /** Refuse a bot's send the way Telegram does when it may not post there. */
-  function requireCanSend(chat, caller) {
+  function requireCanSend(chat, caller, what = "text messages") {
     // A private chat is the caller's own with the user (botChat). One opened
     // only for a join request stays open while the request may be answered.
     if (chat.type === "private") {
@@ -2651,7 +2709,7 @@ export async function startTestServer({
     ) {
       throw new TelegramError(
         400,
-        "Bad Request: not enough rights to send text messages to the chat",
+        `Bad Request: not enough rights to send ${what} to the chat`,
       );
     }
   }
@@ -3458,7 +3516,7 @@ export async function startTestServer({
     // Serialised now, so later state changes cannot rewrite a sent update.
     const body = `{"update_id":${updateId},${JSON.stringify(type)}:${seenBy(record, inviteLinkSeenBy(record, payload))}}`;
     // Telegram keeps an update for a day after it happened, a button press
-    // for 150 seconds (the timeouts of telegram-bot-api's add_update calls).
+    // or a stopped draft for 150 seconds (the timeouts of telegram-bot-api's add_update calls).
     const happened =
       type === "business_connection"
         ? now()
@@ -3474,7 +3532,9 @@ export async function startTestServer({
     sentUpdates.set(updateKey(record.id, updateId), {
       record,
       body,
-      expiresAt: type === "callback_query" ? now() + 150 : happened + 86_400,
+      expiresAt: ["callback_query", "stopped_message_generation"].includes(type)
+        ? now() + 150
+        : happened + 86_400,
       queue: webhookQueue(type, payload, updateId),
       type,
       chatId,
@@ -3544,6 +3604,8 @@ export async function startTestServer({
       case "edited_business_message":
       case "deleted_business_messages":
         return queue(payload.chat.id, 11);
+      case "stopped_message_generation":
+        return queue(payload.chat.id, 15);
       case "poll":
         return queue(payload.id);
       case "poll_answer":
@@ -4661,6 +4723,8 @@ export async function startTestServer({
       ...entryMarks(),
     };
     chat.messages.set(message.message_id, entry);
+    // The bot's message takes the place of its draft.
+    if (chat.type === "private" && from.id === chat.botId) delete chat.draft;
     if (chat.type === "group") viewMessageIds(chat, entry);
     // The last bot to send a message to the group hears general commands
     // in privacy mode (privacyRecipient). A service message its action made
@@ -5443,8 +5507,15 @@ export async function startTestServer({
     },
     sendMessage: (p, caller) =>
       p.business_connection_id
-        ? sendBusinessMessage(p, caller)
+        ? sendBusinessMessage(p, caller, textFields(p))
         : sendFrom(p, caller, textFields(p)),
+    sendRichMessage: (p, caller) =>
+      p.business_connection_id
+        ? sendBusinessMessage(p, caller, richFields(p, caller))
+        : sendFrom(p, caller, richFields(p, caller), "the rich message"),
+    sendMessageDraft: (p, caller) => sendDraft(p, caller, draftText(p)),
+    sendRichMessageDraft: (p, caller) =>
+      sendDraft(p, caller, richFields(p, caller, { draft: true })),
     getBusinessConnection: (p, caller) =>
       businessConnectionObject(
         requireBusinessConnection(p.business_connection_id, caller),
@@ -5454,7 +5525,13 @@ export async function startTestServer({
     sendVideo: (p, caller) => sendMedia(p, caller, "video"),
     sendAnimation: (p, caller) => sendMedia(p, caller, "animation"),
     sendSticker: (p, caller) => sendMedia(p, caller, "sticker"),
-    editMessageText: (p, caller) => editMessage(p, caller, "text", textEdit(p)),
+    editMessageText: (p, caller) =>
+      editMessage(
+        p,
+        caller,
+        "text",
+        p.rich_message === undefined ? textEdit(p) : richEdit(p, caller),
+      ),
     editMessageReplyMarkup: (p, caller) =>
       editMessage(p, caller, "reply_markup", () => {}),
     editMessageCaption: (p, caller) =>
@@ -5467,7 +5544,9 @@ export async function startTestServer({
       editEphemeralMessage(
         p,
         caller,
-        ephemeralTextEdit(textFields(p, "Bad Request: MESSAGE_TOO_LONG")),
+        p.rich_message === undefined
+          ? ephemeralTextEdit(textFields(p, "Bad Request: MESSAGE_TOO_LONG"))
+          : ephemeralRichEdit(p, caller),
       ),
     editEphemeralMessageReplyMarkup: (p, caller) =>
       editEphemeralMessage(p, caller, () => {}, true),
@@ -6113,7 +6192,7 @@ export async function startTestServer({
       }
       // Every item is read before the chat (get_input_message_contents).
       const items = jsonList(p.media, "media", "InputMedia", (item) => {
-        inputMediaType(p, item, true);
+        inputMediaType(p, item, { album: true });
         return item;
       });
       const types = items.map((item) => item.type);
@@ -6684,9 +6763,10 @@ export async function startTestServer({
 
   /**
    * Sends one message, or, when the content is a list, an album of them in
-   * one send (sendMessageAlbum).
+   * one send (sendMessageAlbum). `what` is what a bot that may not send is
+   * told it has no rights for.
    */
-  async function sendFrom(p, caller, fields) {
+  async function sendFrom(p, caller, fields, what) {
     const parameters = replyParameters(p);
     // Message.reply_markup only ever carries an inline keyboard; reply
     // keyboards and ForceReply are shown to the user, not echoed back. The
@@ -6696,7 +6776,7 @@ export async function startTestServer({
     const markup = keyboard ? undefined : inline;
     const ephemeral = p.ephemeral_message_parameters;
     const chat = botChat(p.chat_id, caller, { send: true });
-    requireCanSend(chat, caller);
+    requireCanSend(chat, caller, what);
     requireTopic(chat, topicParam(p));
     // Checking the topic loads it into the bot's TDLib (Client.cpp
     // check_message_topic, getForumTopic), which then knows it.
@@ -6707,7 +6787,7 @@ export async function startTestServer({
     const reply = replyFields(chat, p, caller, parameters);
     // Content given as a function is read only now, after the chat and reply
     // checks, as TDLib reads a file or live location only when it sends.
-    const body = typeof fields === "function" ? fields() : fields;
+    const body = typeof fields === "function" ? fields(chat) : fields;
     // Telegram's server, not the Bot API server or TDLib, decides who may
     // get an ephemeral message, so that comes after their checks.
     const receiver =
@@ -6960,6 +7040,9 @@ export async function startTestServer({
    */
   function replyQuote(message, parameters) {
     if (parameters.quote == null || parameters.quote === "") return null;
+    if (message.rich_message) {
+      throw unimplementedCase("reply_parameters.quote of a rich message");
+    }
     const quote = formatOrFail(
       String(parameters.quote),
       parameters.quote_parse_mode,
@@ -7006,9 +7089,15 @@ export async function startTestServer({
    * The quote Telegram adds to a reply to another chat that chose none: the
    * replied message's text or caption, up to 1024 characters, with the
    * entities a quote keeps (TDLib RepliedMessageInfo.cpp and
-   * MessageQuote::create_automatic_quote).
+   * MessageQuote::create_automatic_quote). A rich message's is made of
+   * TextQuote.rich_texts, which this server does not make: the reply goes out
+   * without it, and the gap is reported.
    */
   function automaticQuote(message) {
+    if (message.rich_message) {
+      reportUnimplemented("the quote of a rich message from another chat");
+      return null;
+    }
     const original = quotable(message);
     if (!original.text) return null;
     const text = [...original.text].slice(0, QUOTE_LENGTH_MAX).join("");
@@ -7091,7 +7180,8 @@ export async function startTestServer({
   /**
    * ExternalReplyInfo for a reply to another chat: the message's origin, its
    * chat and id when the chat is a supergroup or a channel, and its media
-   * without the caption, or a text's link preview options (TDLib
+   * without the caption, or a text's link preview options; a rich message
+   * shows only in the quote (TDLib
    * RepliedMessageInfo.cpp, Client.cpp JsonExternalReplyInfo). A live photo
    * is live_photo alone, without the photo a message also carries.
    * https://core.telegram.org/bots/api#externalreplyinfo
@@ -7104,7 +7194,7 @@ export async function startTestServer({
         ? message.link_preview_options
           ? { link_preview_options: message.link_preview_options }
           : {}
-        : type
+        : type && type !== "rich_message"
           ? { [type]: message[type] }
           : {};
     return {
@@ -7164,6 +7254,269 @@ export async function startTestServer({
         ...(options ? { link_preview_options: options } : {}),
       };
     };
+  }
+
+  /**
+   * rich_message of a send, an edit or, with `draft`, a draft (Client.cpp
+   * get_input_rich_message). The Bot API server reads it with the request;
+   * the returned step makes the Message field once the chat is known.
+   */
+  function richFields(p, caller, { draft = false } = {}) {
+    // What rich.js refuses or does not know, as this server answers it.
+    const answered = (work) => {
+      try {
+        return work();
+      } catch (error) {
+        if (error instanceof RichMessageError) {
+          throw new TelegramError(
+            400,
+            `Bad Request: ${lowerFirst(error.message)}`,
+          );
+        }
+        if (error instanceof UnsettledRichCase) {
+          throw unimplementedCase(`rich_message with ${error.message}`);
+        }
+        throw error;
+      }
+    };
+    return answered(() => {
+      const given = jsonParam(p.rich_message, "rich message");
+      if (given === undefined) {
+        throw new RichMessageError("Rich message must be non-empty");
+      }
+      const make = readRichMessage(given, {
+        draft,
+        user: entityUser,
+        input: (input) => richInput(p, input, caller, draft),
+        source: richSource,
+      });
+      return (chat) => {
+        const message = answered(make);
+        if (chat) requireRichMediaRights(chat, caller, message);
+        return { rich_message: message };
+      };
+    });
+  }
+
+  /**
+   * A bot restricted from a kind of media can't send a rich message that has
+   * it (TDLib RichMessage::can_send).
+   */
+  function requireRichMediaRights(chat, caller, message) {
+    if (chat.type === "private") return;
+    const member = memberStatus(chat, caller.id);
+    if (member.status !== "restricted") return;
+    for (const type of richMessageMedia(message)) {
+      const { permission } =
+        type === "photo"
+          ? { permission: "can_send_photos" }
+          : MEMBER_MEDIA[type === "voice_note" ? "voice" : type];
+      if (member.permissions?.[permission] !== true) {
+        throw new TelegramError(
+          400,
+          "Bad Request: not enough rights to send the rich message to the chat",
+        );
+      }
+    }
+  }
+
+  /** A rich message's media block (RichBlockPhoto and the like) for a file. */
+  function richMediaBlock(file, spoiler) {
+    const type = file.kind === "voice" ? "voice_note" : file.kind;
+    if (
+      !["photo", "video", "animation", "audio", "voice_note", "document"].some(
+        (known) => known === type,
+      )
+    ) {
+      throw unimplementedCase(`rich_message with a ${type} file`);
+    }
+    return {
+      type,
+      [type]: mediaField(file.kind, file),
+      ...(spoiler && ["photo", "video", "animation"].includes(type)
+        ? { has_spoiler: true }
+        : {}),
+    };
+  }
+
+  /**
+   * An InputMedia in a rich message. It is read with the request
+   * (inputMediaType), and the returned step makes its block. A draft takes
+   * only files Telegram has (TDLib DialogActionManager::send_dialog_action).
+   */
+  function richInput(p, input, caller, draft) {
+    let type;
+    try {
+      type = inputMediaType(p, input, { voiceNotes: true });
+    } catch (error) {
+      throw new RichMessageError(error.message);
+    }
+    return () => {
+      const kind = type === "voice_note" ? "voice" : type;
+      const named = namedFile(p, input.media);
+      if (draft && (Buffer.isBuffer(named) || !files.has(named))) {
+        throw new RichMessageError(
+          "New files can't be uploaded using the method",
+        );
+      }
+      return richMediaBlock(
+        sentFile(p, input.media, kind, caller, senderMeta(input)),
+        input.has_spoiler === true,
+      );
+    };
+  }
+
+  /**
+   * The media a Markdown or HTML link names: tg://photo?id= and the like one
+   * of InputRichMessage.media, an HTTP URL a file Telegram fetches. This
+   * server fetches nothing: a one-byte file stands in for it, of the kind its
+   * extension says, or else its tag. UNVERIFIED: Telegram goes by the MIME
+   * type its fetch finds.
+   */
+  function richSource({ src, tag, spoiler }, media) {
+    const link = /^tg:\/\/(photo|video|document|audio)\?id=([^&#]*)$/i.exec(
+      src,
+    );
+    if (link) {
+      const found = media.get(link[2]);
+      const kinds = {
+        photo: ["photo"],
+        video: ["video", "animation"],
+        audio: ["audio", "voice_note"],
+        document: ["document"],
+      }[link[1].toLowerCase()];
+      if (!found || !kinds.includes(found.type)) {
+        throw unimplementedCase(`rich_message with ${src}, not in its media`);
+      }
+      const block = found.resolve();
+      const covered = ["photo", "video", "animation"].includes(block.type);
+      return spoiler && covered ? { ...block, has_spoiler: true } : block;
+    }
+    if (!/^https?:\/\//i.test(src) || unparsableUrl(src)) {
+      throw unimplementedCase(`rich_message with media from ${src}`);
+    }
+    const extension = /\.([a-z0-9]+)$/i.exec(src.replace(/[?#].*$/s, ""))?.[1];
+    const kind =
+      RICH_MEDIA_EXTENSIONS[extension?.toLowerCase()] ??
+      { video: "video", audio: "audio", "tg-document": "document" }[tag] ??
+      "photo";
+    return richMediaBlock(registerFile(Buffer.alloc(1), kind, {}), spoiler);
+  }
+
+  /** The text of a draft: up to 4096 characters, or none for "Thinking…". */
+  function draftText(p) {
+    const formatted = formatOrFail(
+      String(p.text ?? ""),
+      p.parse_mode,
+      p.entities,
+    );
+    return () => {
+      if (isEmptyText(formatted.text)) return { text: "" };
+      if ([...formatted.text].length > 4096) {
+        throw new TelegramError(400, "Bad Request: MESSAGE_TOO_LONG");
+      }
+      return {
+        text: formatted.text,
+        ...(formatted.entities.length > 0
+          ? { entities: formatted.entities }
+          : {}),
+      };
+    };
+  }
+
+  /**
+   * A bot shows the user a message it is still writing (sendMessageDraft,
+   * sendRichMessageDraft): no message, only what stands in the private chat
+   * for 30 seconds or until the bot sends one. A later draft replaces it.
+   * Elsewhere Telegram answers TEXTDRAFT_PEER_INVALID
+   * (https://core.telegram.org/method/messages.setTyping).
+   * UNVERIFIED: a draft the user stopped takes no further changes; Telegram
+   * documents only that the button stops further drafts, and the bot is
+   * answered True here.
+   */
+  function sendDraft(p, caller, read) {
+    const id = clampedInteger(p.draft_id, 0, -(2 ** 63), 2 ** 63);
+    const chat = botChat(p.chat_id, caller, { send: true });
+    requireCanSend(chat, caller);
+    const content = read();
+    if (chat.type !== "private") {
+      throw new TelegramError(400, "Bad Request: TEXTDRAFT_PEER_INVALID");
+    }
+    if (id === 0) throw unimplementedCase("a message draft with draft_id 0");
+    if (chat.stoppedDraft !== id) {
+      chat.draft = {
+        draft_id: id,
+        at: clock.now(),
+        requestId: execution.getStore()?.request_id ?? null,
+        ...content,
+        can_stop: isTrue(p.can_stop),
+        keep_on_stop: isTrue(p.keep_on_stop),
+        stopped: false,
+      };
+      scheduleDraftEnd(chat);
+    }
+    appliedCheckpoint();
+    waits.notify();
+    return true;
+  }
+
+  /** Takes the draft away when its time is up, so that the viewer hears. */
+  function scheduleDraftEnd(chat) {
+    const key = `draft:${privateKey(chat.id, chat.botId)}`;
+    expiryTasks.get(key)?.();
+    expiryTasks.delete(key);
+    if (!chat.draft) return;
+    const cancel = clock.schedule(
+      () => {
+        expiryTasks.delete(key);
+        if (!shownDraft(chat)) delete chat.draft;
+        waits.notify();
+      },
+      Math.max(0, chat.draft.at + DRAFT_MS - clock.now()),
+      { passive: true },
+    );
+    expiryTasks.set(key, cancel);
+  }
+
+  /** The draft on the user's screen, or null. */
+  function shownDraft(chat) {
+    return chat?.draft && clock.now() - chat.draft.at < DRAFT_MS
+      ? chat.draft
+      : null;
+  }
+
+  /** A draft as the control API shows it. */
+  function draftView(draft) {
+    if (!draft) return null;
+    const { at: _at, requestId: _request, ...view } = draft;
+    return structuredClone(view);
+  }
+
+  /**
+   * The user presses a draft's Stop button: the bot gets
+   * stopped_message_generation, and the draft goes unless the bot asked to
+   * keep it (https://core.telegram.org/bots/api#messagegenerationstopped).
+   */
+  async function stopDraft(chat) {
+    const draft = shownDraft(chat);
+    if (!draft?.can_stop || draft.stopped) {
+      throw new TelegramError(
+        400,
+        "The chat shows no draft with a Stop button",
+      );
+    }
+    chat.stoppedDraft = draft.draft_id;
+    if (draft.keep_on_stop) draft.stopped = true;
+    else delete chat.draft;
+    waits.notify();
+    const record = [...bots.values()].find((each) => each.id === chat.botId);
+    if (record) {
+      await emitTo(record, "stopped_message_generation", {
+        chat: chatObject(chat),
+        draft_id: draft.draft_id,
+      });
+    }
+    return { draft_id: draft.draft_id };
   }
 
   /**
@@ -7876,11 +8229,10 @@ export async function startTestServer({
   }
 
   /** The bot answers in a business chat, as the owner. */
-  function sendBusinessMessage(p, caller) {
-    const text = textFields(p);
+  function sendBusinessMessage(p, caller, read) {
     const markup = inlineMarkup(p.reply_markup);
     const { connection, userId } = businessReplyChat(p, caller);
-    const fields = text();
+    const fields = read();
     requireButtonData(markup);
     return addBusinessMessage(
       connection,
@@ -8145,7 +8497,7 @@ export async function startTestServer({
    * Whether a bot may make this kind of edit ("text", "caption", "media" or
    * "reply_markup") to a message it may edit (requireEditable), as TDLib's
    * can_edit_message and edit methods decide (MessagesManager.cpp). Text
-   * edits need a text message, caption edits media that takes a caption, and
+   * edits need a text or rich message, caption edits media that takes a caption, and
    * media edits media or text. Other content only has its inline keyboard
    * changed; an open poll counts as editable, since it can still be stopped,
    * and so does a live location during its live_period.
@@ -8171,7 +8523,7 @@ export async function startTestServer({
     if (!editable) {
       throw new TelegramError(400, "Bad Request: message can't be edited");
     }
-    if (kind === "text" && type !== "text") {
+    if (kind === "text" && !["text", "rich_message"].includes(type)) {
       throw new TelegramError(
         400,
         "Bad Request: there is no text in the message to edit",
@@ -8212,6 +8564,7 @@ export async function startTestServer({
       JSON.stringify([
         message.text,
         message.entities,
+        message.rich_message,
         message.caption,
         message.caption_entities,
         message.reply_markup,
@@ -8302,9 +8655,38 @@ export async function startTestServer({
     const text = textFields(p, "Bad Request: MESSAGE_TOO_LONG");
     return (message) => {
       const formatted = text();
+      delete message.rich_message;
       delete message.entities;
       delete message.link_preview_options;
       Object.assign(message, formatted);
+    };
+  }
+
+  /** editMessageText with rich_message, which replaces the whole message. */
+  function richEdit(p, caller) {
+    const read = richFields(p, caller);
+    return (message) => {
+      const fields = read();
+      delete message.text;
+      delete message.entities;
+      delete message.link_preview_options;
+      Object.assign(message, fields);
+    };
+  }
+
+  /**
+   * editEphemeralMessageText with rich_message. No source says what Telegram
+   * does with one for a media message.
+   */
+  function ephemeralRichEdit(p, caller) {
+    const edit = richEdit(p, caller);
+    return (message) => {
+      if (!["text", "rich_message"].includes(contentType(message))) {
+        throw unimplementedCase(
+          "editEphemeralMessageText with rich_message on a media message",
+        );
+      }
+      edit(message);
     };
   }
 
@@ -8337,8 +8719,9 @@ export async function startTestServer({
     return (message) => {
       const { text = "", entities, link_preview_options } = read();
       const type = contentType(message);
-      if (type === "text") {
+      if (type === "text" || type === "rich_message") {
         if (!text) return;
+        delete message.rich_message;
         delete message.entities;
         delete message.link_preview_options;
         Object.assign(message, {
@@ -8367,10 +8750,11 @@ export async function startTestServer({
    * The type of an InputMedia, read as Client::get_input_media reads it: the
    * caption's markup (TDLib checks its entities and length later), the type,
    * the file, a live photo's still photo, then whether the type can be sent
-   * this way; an album takes no animation. A problem throws an Error with the
-   * reason Telegram gives after "can't parse InputMedia: ".
+   * this way; an album takes no animation, and only a rich message a voice
+   * note. A problem throws an Error with the reason Telegram gives after
+   * "can't parse InputMedia: ".
    */
-  function inputMediaType(p, input, album = false) {
+  function inputMediaType(p, input, { album = false, voiceNotes } = {}) {
     if (!isObject(input)) throw new Error("expected an Object");
     if (input.caption != null && input.caption !== "") {
       try {
@@ -8390,7 +8774,9 @@ export async function startTestServer({
           : type === "animation" && album
             ? `type "${type}" can't be used in sendMediaGroup`
             : type === "voice_note"
-              ? `type "${type}" is not allowed`
+              ? voiceNotes
+                ? null
+                : `type "${type}" is not allowed`
               : !MEDIA_KINDS.includes(type)
                 ? `type "${type}" is unsupported`
                 : null;
@@ -8476,6 +8862,7 @@ export async function startTestServer({
         }
       }
       delete message.text;
+      delete message.rich_message;
       delete message.entities;
       delete message.link_preview_options;
       for (const kind of MEDIA_KINDS) delete message[kind];
@@ -8901,7 +9288,9 @@ export async function startTestServer({
 
   /** Whether a stored message matches a message wait's text and buttons. */
   function matchesContent(message, condition, pattern) {
-    const text = message.text ?? message.caption;
+    const text = message.rich_message
+      ? richMessageText(message.rich_message)
+      : (message.text ?? message.caption);
     if (condition.contains != null && !text?.includes(condition.contains)) {
       return false;
     }
@@ -8909,10 +9298,10 @@ export async function startTestServer({
     if (condition.buttonText == null && condition.buttonData == null) {
       return true;
     }
-    return (message.reply_markup?.inline_keyboard?.flat() ?? []).some(
+    return messageButtons(message).some(
       (button) =>
         (condition.buttonText == null ||
-          button.text === condition.buttonText) &&
+          richTextString(button.text) === condition.buttonText) &&
         (condition.buttonData == null ||
           button.callback_data === condition.buttonData),
     );
@@ -9572,6 +9961,7 @@ export async function startTestServer({
     epoch += 1;
     for (const chat of chats.values())
       for (const userId of chat.members.keys()) scheduleExpiry(chat, userId);
+    for (const chat of privateChats.values()) scheduleDraftEnd(chat);
     waits.notify();
     return { restored: true, epoch };
   }
@@ -10466,6 +10856,16 @@ export async function startTestServer({
               }),
       };
     }
+    if (resource === "users" && id && sub === "draft") {
+      // What a bot is still writing to the user (sendMessageDraft).
+      requireUser(id);
+      const chat = privateChatOf(
+        id,
+        (method === "GET" ? query.bot_id : body.bot_id) || bot.id,
+      );
+      if (method === "GET" && !subId) return draftView(shownDraft(chat));
+      if (method === "POST" && subId === "stop") return stopDraft(chat);
+    }
     if (resource === "users" && id && sub === "dm") {
       // The user's private chat with one bot: bot_id names it, by default
       // the first bot. Only the user writing to the bot opens it; reading it
@@ -10742,7 +11142,7 @@ export async function startTestServer({
     if (!entry || entry.deleted) {
       throw new TelegramError(400, "MESSAGE_ID_INVALID");
     }
-    const buttons = entry.message.reply_markup?.inline_keyboard?.flat() ?? [];
+    const buttons = messageButtons(entry.message);
     if (
       !buttons.some((button) => button.callback_data === String(data ?? ""))
     ) {
@@ -10856,10 +11256,12 @@ export async function startTestServer({
         "Only the receiver of an ephemeral message sees it",
       );
     }
-    const buttons = entry.message.reply_markup?.inline_keyboard?.flat() ?? [];
+    const buttons = messageButtons(entry.message);
     let found;
     if (typeof button === "string") {
-      found = buttons.find((candidate) => candidate.text === button);
+      found = buttons.find(
+        (candidate) => richTextString(candidate.text) === button,
+      );
     } else if (Number.isInteger(button) && button >= 0) {
       found = buttons[button];
     } else {
@@ -12759,6 +13161,7 @@ ${buttons}
       }
     },
     messageLogEntry,
+    draft: shownDraft,
     namedMessageIds,
     eventJson,
     fileBytes: (fileId) => files.get(String(fileId))?.file.data ?? null,
@@ -13232,6 +13635,19 @@ ${buttons}
         ...(addToChatId != null ? { add_to_chat_id: addToChatId } : {}),
         ...(botId != null ? { bot_id: botId } : {}),
       }),
+    getDraft: (userId, { botId } = {}) =>
+      act(
+        "GET",
+        `users/${userId}/draft`,
+        {},
+        botId != null ? { bot_id: String(botId) } : {},
+      ),
+    stopDraft: (userId, { botId } = {}) =>
+      act(
+        "POST",
+        `users/${userId}/draft/stop`,
+        botId != null ? { bot_id: botId } : {},
+      ),
     getMessages: (chatId) => act("GET", `chats/${chatId}/messages`),
     getMessage: (chatId, messageId) =>
       act("GET", `chats/${chatId}/messages/${messageId}`),

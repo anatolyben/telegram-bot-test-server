@@ -195,7 +195,7 @@ function dateTimeFormat(format) {
  * "R" alone, or any of tTdDwW where the last of d and D and the last of t and
  * T win; null for anything else.
  */
-function givenDateTimeFormat(format) {
+export function givenDateTimeFormat(format) {
   if (format === "r" || format === "R") return "r";
   if (!/^[tTdDwW]*$/.test(format)) return null;
   const last = (pattern) => format.match(pattern)?.at(-1) ?? "";
@@ -251,7 +251,7 @@ function tgLinkParameters(url, host) {
  * LinkManager get_link_custom_emoji_id, get_link_formatted_date); null when
  * the URL is neither.
  */
-function emojiOrTimeEntity(url) {
+export function emojiOrTimeEntity(url) {
   const id = tgLinkParameters(url, "emoji")?.find(([key]) => key === "id")?.[1];
   const emoji = id === undefined ? null : exactInteger(id, 64);
   if (emoji != null && emoji !== 0n) {
@@ -1244,7 +1244,7 @@ function matchUrls(text) {
 }
 
 /** TDLib is_email_address. */
-function isEmailAddress(text) {
+export function isEmailAddress(text) {
   const at = text.indexOf("@");
   if (at < 0 || at === text.length - 1) return false;
   const userParts = text.slice(0, at).split(/[.+]/);

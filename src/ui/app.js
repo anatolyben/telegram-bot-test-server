@@ -828,7 +828,12 @@ export function startViewer({ render, interact, views, source, root }) {
         patchScrolled(
           scroller,
           items,
-          render.streamEntries(list, ctx, { empty }),
+          [
+            ...render.streamEntries(list, ctx, { empty }),
+            ...(slot.attached && page?.draft
+              ? [{ key: "draft", html: render.renderDraft(page.draft, ctx) }]
+              : []),
+          ],
           scrollMode,
         );
         patchHtml(
