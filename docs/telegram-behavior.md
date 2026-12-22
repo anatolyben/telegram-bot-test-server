@@ -261,6 +261,15 @@ update it got. If that user never wrote to the bot, the chat is empty: `getChat`
 the like (`Client::check_message`). For anyone else the call gets `400 Bad Request: chat not found`
 (`TdOnCheckChatCallback`).
 
+A method for groups and channels finds the private chat too, and refuses it in its own words:
+`can't ban members in private chats`, `can't change private chat title` (`photo`, `description`,
+`permissions`), `can't invite members to a private chat`, `the chat can't have join requests`,
+`there are no administrators in the private chat`, or `method is available only in …`.
+`getChatMemberCount` answers 2, and `getChatMember` shows the user and the bot each as a `member`,
+and anyone else as `member not found`. `getChat` shows a user with `can_send_gift`, every gift type
+accepted, as an account has it until its owner chooses otherwise, and any chat with the
+`accent_color_id` of one that chose no color, its id modulo 7.
+
 ### Privacy mode
 
 A bot can run in privacy mode (`privacyMode`, off by default), as BotFather sets it. In a group or
@@ -422,7 +431,8 @@ for any deletion. "All topics except for the "General" topic can be deleted"
 ([forums][forum-docs]), but no source gives Telegram's answer to deleting it, so that call is
 reported as unimplemented.
 `unpinAllForumTopicMessages` and `unpinAllGeneralForumTopicMessages` unpin a topic's messages with
-the pinning right; a chat with no topics fails with `chat doesn't have topics`.
+the pinning right; a chat with no topics fails with `chat doesn't have topics`, except a private
+one, where either unpins every message, whatever topic it names.
 
 Not modeled: a custom emoji topic icon. `createForumTopic` and `editForumTopic` with one get the
 answer to a method this server lacks.
