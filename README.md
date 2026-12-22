@@ -1752,6 +1752,15 @@ pnpm install
 pnpm test
 ```
 
+`test/live.test.js` makes the same calls to this server and to Telegram and compares the answers.
+`pnpm test` skips it unless you name a bot made only for this and a user who has sent it `/start`:
+
+```sh
+TELEGRAM_LIVE_TOKEN=<token> TELEGRAM_LIVE_CHAT_ID=<user id> pnpm vitest run test/live.test.js
+```
+
+It covers text messages, their edits and inline keyboards in a private chat, not the whole server.
+
 `pnpm bench`, `node bench/reuse.mjs` and `node --expose-gc bench/scaling.mjs` measure the server.
 The scaling benchmark accepts `BENCH_HISTORY`, `BENCH_MESSAGES`, `BENCH_OBSERVERS` and
 `BENCH_ROUNDS` for larger runs; a small sample is not a throughput guarantee. The
