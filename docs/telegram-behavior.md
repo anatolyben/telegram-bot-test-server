@@ -984,7 +984,9 @@ the explicit entities are ignored; `none` (in any letter case) sends the text as
 unknown mode fails with `unsupported parse_mode`. The stored response has plain text and UTF-16
 entity offsets. Formatting also applies to album captions, media edits, copy captions, reply quotes
 and business text sends. Links, mentions, commands, hashtags and cashtags can be detected inside
-styles; code, pre and explicit links suppress overlapping automatic detection.
+styles; code, pre and explicit links suppress overlapping automatic detection. Nested or crossing
+styles come back split where the inner one starts, so `<b>a<i>b</i>c</b>` is bold `a`, bold `bc`
+and italic `b`.
 
 The tests cover malformed markup, crossed Markdown delimiters, invalid entity ranges
 (including surrogate-pair boundaries), style splitting around code, and overlapping blockquote
