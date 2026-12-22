@@ -34,6 +34,13 @@ import {
   isEmptyText,
 } from "./formatting.js";
 import {
+  checkHttpsLink,
+  checkLink,
+  linkUserId,
+  unparsableUrl,
+  urlParts,
+} from "./links.js";
+import {
   readRichMessage,
   RichMessageError,
   richMessageButtons,
@@ -1381,67 +1388,6 @@ function unreadableFileId(id) {
 }
 
 /**
- * Why TDLib's parse_url cannot read a file's HTTP URL, or null when it can
- * (tdutils HttpUrl.cpp). A URL without a protocol reads as http.
- */
-function unparsableUrl(url) {
-  const protocol = /^([^:/?#@[\]]*):\/\//.exec(url);
-  if (protocol && !["http", "https"].includes(protocol[1].toLowerCase())) {
-    return "Unsupported URL protocol";
-  }
-  const authority = url
-    .slice(protocol ? protocol[0].length : 0)
-    .split(/[/?#]/)[0];
-  let colon = authority.length - 1;
-  while (colon > 0 && !":]@".includes(authority[colon])) colon -= 1;
-  let userinfoHost = authority;
-  if (colon > 0 && authority[colon] === ":") {
-    const port = authority.slice(colon + 1);
-    if (!/^0*[1-9]\d*$/.test(port) || Number(port) > 65535) {
-      return "Wrong port number specified in the URL";
-    }
-    userinfoHost = authority.slice(0, colon);
-  }
-  const at = userinfoHost.lastIndexOf("@");
-  const userinfo = at === -1 ? "" : userinfoHost.slice(0, at);
-  const host = userinfoHost.slice(at + 1);
-  const ipv6 = host.startsWith("[") && host.endsWith("]");
-  if (ipv6) {
-    const address = host.length > 2 ? host.slice(1, -1) : host;
-    // inet_pton takes no zone index.
-    if (!net.isIPv6(address) || address.includes("%")) {
-      return "Wrong IPv6 address specified in the URL";
-    }
-  }
-  if (host === "") return "URL host is empty";
-  if (host === ".") return "Host is invalid";
-  if (ipv6) return null;
-  // Letters, digits, RFC 3986's other allowed characters, percent-encoded
-  // bytes and any non-ASCII character.
-  const disallowed = (part, name, colonAllowed) => {
-    for (let i = 0; i < part.length; i += 1) {
-      const char = part[i];
-      if (
-        /[\w.\-!$,~*'();&+=]/.test(char) ||
-        (colonAllowed && char === ":") ||
-        char.charCodeAt(0) >= 128
-      ) {
-        continue;
-      }
-      if (char !== "%") return `Disallowed character in URL ${name}`;
-      if (!/^[\da-f]{2}$/i.test(part.slice(i + 1, i + 3))) {
-        return `Wrong percent-encoded symbol in URL ${name}`;
-      }
-      i += 2;
-    }
-    return null;
-  };
-  return (
-    disallowed(host, "host", false) ?? disallowed(userinfo, "userinfo", true)
-  );
-}
-
-/**
  * Whether the viewer can answer on a server listening there: a loopback
  * address, or a wildcard one, which loopback reaches too.
  */
@@ -1470,107 +1416,6 @@ function httpUrl(value) {
   } catch {
     return false;
   }
-}
-
-/**
- * The parts of an HTTP URL TDLib's parse_url reads (tdutils HttpUrl.cpp),
- * for a URL unparsableUrl accepts: the protocol (http without one), user
- * info, the host in ASCII lower case, the port given, and the rest, which
- * starts with "/", loses trailing spaces and has bytes up to 0x20
- * percent-encoded.
- */
-function urlParts(url) {
-  const protocol = /^([^:/?#@[\]]*):\/\//.exec(url);
-  const rest = url.slice(protocol ? protocol[0].length : 0);
-  const end = rest.search(/[/?#]/);
-  const authority = end === -1 ? rest : rest.slice(0, end);
-  let colon = authority.length - 1;
-  while (colon > 0 && !":]@".includes(authority[colon])) colon -= 1;
-  const hasPort = colon > 0 && authority[colon] === ":";
-  const userinfoHost = hasPort ? authority.slice(0, colon) : authority;
-  const at = userinfoHost.lastIndexOf("@");
-  const host = userinfoHost
-    .slice(at + 1)
-    .replace(/[A-Z]/g, (char) => char.toLowerCase());
-  const query = (end === -1 ? "" : rest.slice(end)).replace(
-    /[ \t\r\n\0\v]+$/,
-    "",
-  );
-  return {
-    protocol: protocol ? protocol[1].toLowerCase() : "http",
-    userinfo: at === -1 ? "" : userinfoHost.slice(0, at),
-    host,
-    ipv6: host.startsWith("["),
-    port: hasPort ? Number(authority.slice(colon + 1)) : 0,
-    query: `${query.startsWith("/") ? "" : "/"}${query}`.replace(
-      /[\0-\x20]/g,
-      (char) =>
-        `%${char.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")}`,
-    ),
-  };
-}
-
-/**
- * A text link's URL as TDLib checks and rewrites it (LinkManager::check_link):
- * a tg:, ton: or tonsite: link keeps its scheme and needs a host of letters,
- * digits, "-" and "_"; any other must be an HTTP URL whose host has a dot,
- * and comes back as HttpUrl::get_url writes it. Returns { url } or { error }.
- */
-function checkLink(link) {
-  const scheme = ["tg", "ton", "tonsite"].find(
-    (name) => link.slice(0, name.length + 1).toLowerCase() === `${name}:`,
-  );
-  let rest = scheme ? link.slice(scheme.length + 1) : link;
-  if (scheme && rest.startsWith("//")) rest = rest.slice(2);
-  const unparsable = unparsableUrl(rest);
-  if (unparsable) return { error: unparsable };
-  const url = urlParts(rest);
-  if (scheme) {
-    if (
-      rest.slice(0, 7).toLowerCase() === "http://" ||
-      url.protocol === "https" ||
-      url.userinfo ||
-      url.port ||
-      url.ipv6
-    ) {
-      return { error: scheme === "tg" ? "Wrong tg URL" : "Wrong ton URL" };
-    }
-    if (
-      /[^a-z0-9_.-]/.test(url.host) ||
-      (scheme !== "tonsite" && url.host.includes("."))
-    ) {
-      return { error: "Unallowed characters in URL host" };
-    }
-    const query = url.query[1] === "?" ? url.query.slice(1) : url.query;
-    return { url: `${scheme}://${url.host}${query}` };
-  }
-  if (!url.host.includes(".") && !url.ipv6) return { error: "Wrong HTTP URL" };
-  return {
-    url: `${url.protocol}://${url.userinfo ? `${url.userinfo}@` : ""}${url.host}${url.port ? `:${url.port}` : ""}${url.query}`,
-  };
-}
-
-/**
- * The user a tg://user?id= link names, as TDLib's
- * LinkManager::get_link_user_id reads it, or null.
- */
-function linkUserId(url) {
-  const link = /^tg:(?:\/\/)?user(?=[/?#]|$)\/?\?([^#]*)/.exec(
-    url.replace(/[A-Z]/g, (char) => char.toLowerCase()),
-  );
-  if (!link) return null;
-  for (const parameter of link[1].split("&")) {
-    const equals = parameter.indexOf("=");
-    if ((equals === -1 ? parameter : parameter.slice(0, equals)) !== "id") {
-      continue;
-    }
-    const value = equals === -1 ? "" : parameter.slice(equals + 1);
-    if (!/^-?\d+$/.test(value)) return null;
-    const id = BigInt(value);
-    // UserId::is_valid: from 1 to 2^40 - 1.
-    return id > 0n && id < 2n ** 40n ? Number(id) : null;
-  }
-  return null;
 }
 
 // The rights a startgroup or startchannel link's admin= parameter names, by
@@ -2656,14 +2501,11 @@ export async function startTestServer({
     }
     text = cleanInput(text);
     if (text === "") throw refuse("menu button text must be non-empty");
-    // It takes HTTPS links alone, checked once the URL can be read.
-    const checked = checkLink(url);
-    const scheme = /^(tg|ton|tonsite):(\/\/)?/i.exec(url)?.[0] ?? "";
-    const invalid =
-      unparsableUrl(url.slice(scheme.length)) ??
-      (/^https:/i.test(url) ? checked.error : "Only HTTPS links are allowed");
-    if (invalid) {
-      throw refuse(`menu button Web App URL '${url}' is invalid: ${invalid}`);
+    const checked = checkHttpsLink(url);
+    if (checked.error) {
+      throw refuse(
+        `menu button Web App URL '${url}' is invalid: ${checked.error}`,
+      );
     }
     return { type: "web_app", text, web_app: { url: checked.url } };
   }
@@ -6408,7 +6250,7 @@ export async function startTestServer({
           "Bad Request: poll has already been closed",
         );
       }
-      requireButtonData(markup);
+      requireButtonData(checkedMarkup(markup));
       entry.message.poll.is_closed = true;
       // Only a message's poll carries its description and media.
       const {
@@ -7539,12 +7381,65 @@ export async function startTestServer({
   }
 
   /**
-   * callback_data is 1-64 bytes (https://core.telegram.org/bots/api#inlinekeyboardbutton).
-   * Telegram's servers, not the Bot API server, refuse longer data, so this
-   * comes after the chat and message checks, as the message is stored.
+   * An inline keyboard with its buttons' URLs as TDLib checks and rewrites
+   * them (InlineKeyboardButton.cpp get_inline_keyboard_button). TDLib reads
+   * the keyboard once the chat and message are found, before a sent or edited
+   * text's length.
+   */
+  function checkedMarkup(markup) {
+    if (!markup) return markup;
+    const refuse = (reason) => new TelegramError(400, `Bad Request: ${reason}`);
+    const checked = (button) => {
+      const action = inlineButtonAction(button);
+      if (action === "url") {
+        const url = String(button.url);
+        const userId = linkUserId(url);
+        if (userId !== null)
+          return { ...button, url: `tg://user?id=${userId}` };
+        const link = checkLink(url);
+        if (link.error) {
+          throw refuse(
+            `inline keyboard button URL '${url}' is invalid: ${link.error}`,
+          );
+        }
+        return { ...button, url: link.url };
+      }
+      const name = { web_app: "Web App", login_url: "login" }[action];
+      const url = button?.[action]?.url;
+      if (!name || typeof url !== "string") return button;
+      if (linkUserId(url) !== null) {
+        throw refuse(`link to a user can't be used in ${name} URL buttons`);
+      }
+      const link = checkHttpsLink(url);
+      if (link.error) {
+        throw refuse(
+          `inline keyboard button ${name} URL '${url}' is invalid: ${link.error}`,
+        );
+      }
+      return { ...button, [action]: { ...button[action], url: link.url } };
+    };
+    return {
+      ...markup,
+      inline_keyboard: markup.inline_keyboard.map((row) =>
+        Array.isArray(row) ? row.map(checked) : row,
+      ),
+    };
+  }
+
+  /**
+   * callback_data is 1-64 bytes (https://core.telegram.org/bots/api#inlinekeyboardbutton),
+   * and a tg://user?id= button names a user there is. Telegram's servers, not
+   * the Bot API server, refuse others, so this comes after the chat and
+   * message checks, as the message is stored.
    */
   function requireButtonData(markup) {
     for (const button of markup?.inline_keyboard.flat() ?? []) {
+      if (inlineButtonAction(button) === "url") {
+        const userId = linkUserId(String(button.url));
+        if (userId !== null && !users.has(userId)) {
+          throw new TelegramError(400, "Bad Request: BUTTON_USER_INVALID");
+        }
+      }
       if (
         inlineButtonAction(button) === "callback_data" &&
         Buffer.byteLength(String(button.callback_data)) > 64
@@ -7580,7 +7475,7 @@ export async function startTestServer({
     const inline = inlineMarkup(p.reply_markup);
     const keyboard = isReplyKeyboard(p.reply_markup);
     const requests = keyboard ? managedBotRequests(p.reply_markup) : [];
-    const markup = keyboard ? undefined : inline;
+    const given = keyboard ? undefined : inline;
     const ephemeral = p.ephemeral_message_parameters;
     const chat = botChat(p.chat_id, caller, { send: true });
     requireCanSend(chat, caller, what);
@@ -7605,6 +7500,7 @@ export async function startTestServer({
     }
     const reply = replyFields(chat, p, caller, parameters);
     const thread = topicParam(p) || threadOfReply(chat, reply.reply_to_message);
+    const markup = checkedMarkup(given);
     // Content given as a function is read only now, after the chat and reply
     // checks, as TDLib reads a file or live location only when it sends.
     const body = typeof fields === "function" ? fields(chat) : fields;
@@ -9066,8 +8962,9 @@ export async function startTestServer({
   function sendBusinessMessage(p, caller, read) {
     const markup = inlineMarkup(p.reply_markup);
     const { connection, userId } = businessReplyChat(p, caller);
+    const keyboard = checkedMarkup(markup);
     const fields = read();
-    requireButtonData(markup);
+    requireButtonData(keyboard);
     return addBusinessMessage(
       connection,
       userId,
@@ -9379,7 +9276,7 @@ export async function startTestServer({
    * edits a business chat.
    */
   function editMessage(p, caller, kind, apply) {
-    const markup = inlineMarkup(p.reply_markup);
+    const given = inlineMarkup(p.reply_markup);
     let entry;
     if (p.business_connection_id) {
       entry = businessEditEntry(p, caller, kind);
@@ -9392,6 +9289,7 @@ export async function startTestServer({
       requireEditable(chat, entry, caller, kind);
       requireEditableContent(entry, kind);
     }
+    const markup = checkedMarkup(given);
     requireButtonData(markup);
     const edited = editedMessage(entry.message, markup, apply);
     const same = (message) =>
@@ -9436,8 +9334,9 @@ export async function startTestServer({
    */
   function editEphemeralMessage(p, caller, apply, markupOnly = false) {
     const receiverId = userIdParam(p.receiver_user_id, "receiver_user_id");
-    const markup = inlineMarkup(p.reply_markup);
+    const given = inlineMarkup(p.reply_markup);
     const entry = ownEphemeralMessage(p, caller, receiverId);
+    const markup = checkedMarkup(given);
     requireButtonData(markup);
     entry.message = editedMessage(entry.message, markup, apply);
     messageRewrites += 1;

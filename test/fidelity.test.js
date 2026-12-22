@@ -457,6 +457,99 @@ describe("messages and buttons", () => {
     ).toMatchObject(badData);
   });
 
+  // What Telegram answered, recorded by test/live.test.js's calls.
+  it("checks and rewrites a button's URL as Telegram does", async () => {
+    const { server, api } = await setup();
+    const ann = await server.createUser();
+    const send = (button, more) =>
+      api("sendMessage", {
+        chat_id: GROUP,
+        text: "x",
+        reply_markup: { inline_keyboard: [[{ text: "Go", ...button }]] },
+        ...more,
+      });
+    for (const [button, kept] of [
+      [{ url: "example.com" }, { url: "http://example.com/" }],
+      [{ url: "http://127.0.0.1/" }, { url: "http://127.0.0.1/" }],
+      [{ url: "tg:resolve?domain=x" }, { url: "tg://resolve?domain=x" }],
+      [{ url: `tg://user?id=${ann}` }, { url: `tg://user?id=${ann}` }],
+      [
+        { web_app: { url: "https://example.com" } },
+        { web_app: { url: "https://example.com/" } },
+      ],
+    ]) {
+      const { result } = await send(button);
+      expect(result.reply_markup.inline_keyboard).toEqual([
+        [{ text: "Go", ...kept }],
+      ]);
+    }
+
+    const before = await server.getMessages(GROUP);
+    const invalid = (what, url, reason) =>
+      `inline keyboard button ${what}URL '${url}' is invalid: ${reason}`;
+    const https = "Only HTTPS links are allowed";
+    for (const [button, reason] of [
+      ...[
+        ["localhost", "Wrong HTTP URL"],
+        ["http://localhost:3000", "Wrong HTTP URL"],
+        ["https://nope/", "Wrong HTTP URL"],
+        ["ftp://example.com", "Unsupported URL protocol"],
+        ["not a url", "Disallowed character in URL host"],
+      ].map(([url, why]) => [{ url }, invalid("", url, why)]),
+      ...[
+        ["http://example.com", https],
+        ["tg://resolve?domain=x", https],
+        ["https://localhost", "Wrong HTTP URL"],
+      ].map(([url, why]) => [
+        { web_app: { url } },
+        invalid("Web App ", url, why),
+      ]),
+      [
+        { login_url: { url: "http://example.com" } },
+        invalid("login ", "http://example.com", https),
+      ],
+      [
+        { login_url: { url: `tg://user?id=${ann}` } },
+        "link to a user can't be used in login URL buttons",
+      ],
+      [{ url: "tg://user?id=1" }, "BUTTON_USER_INVALID"],
+    ]) {
+      expect(await send(button)).toMatchObject({
+        status: 400,
+        description: `Bad Request: ${reason}`,
+      });
+    }
+
+    // After the chat and reply are found, before the text's length.
+    const wrong = `Bad Request: ${invalid("", "nope", "Wrong HTTP URL")}`;
+    const missing = 2 ** 31 - 1;
+    for (const [more, description] of [
+      [{ chat_id: 1 }, "Bad Request: chat not found"],
+      [
+        { reply_parameters: { message_id: missing } },
+        "Bad Request: message to be replied not found",
+      ],
+      [{ text: "x".repeat(4097) }, wrong],
+      [{ text: " " }, wrong],
+    ]) {
+      expect((await send({ url: "nope" }, more)).description).toBe(description);
+    }
+    expect(await server.getMessages(GROUP)).toEqual(before);
+
+    const { result } = await send({ callback_data: "go" });
+    const edit = (method, more) =>
+      api(method, {
+        chat_id: GROUP,
+        message_id: result.message_id,
+        reply_markup: { inline_keyboard: [[{ text: "Go", url: "nope" }]] },
+        ...more,
+      });
+    expect((await edit("editMessageReplyMarkup")).description).toBe(wrong);
+    expect(
+      (await edit("editMessageText", { text: "x".repeat(4097) })).description,
+    ).toBe(wrong);
+  });
+
   it("keeps only the action Telegram reads from a button that sets several", async () => {
     const { server, api, member } = await setup();
     const ann = await member();
@@ -483,7 +576,7 @@ describe("messages and buttons", () => {
 
     expect(sent.reply_markup).toEqual({
       inline_keyboard: [
-        [{ text: "Site", style: "primary", url: "https://example.com" }],
+        [{ text: "Site", style: "primary", url: "https://example.com/" }],
       ],
     });
     await expect(
