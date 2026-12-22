@@ -777,8 +777,8 @@ itself, not as a forward, or a bot in a private chat
 ([Poll](https://core.telegram.org/bots/api#poll)). Once it is closed every bot sees them. `stopPoll`
 closes a poll once; a closed poll, or one in a message the bot can't edit (see [Editing](#editing)),
 fails with `poll can't be stopped`. The bot that stopped it and the bot that sent it then get the
-closed poll as a `poll` update, as [Update](https://core.telegram.org/bots/api#update) says. A channel takes
-anonymous polls only (`non-anonymous polls can't be sent to channel chats`).
+closed poll as a `poll` update, as [Update](https://core.telegram.org/bots/api#update) says. A
+channel takes anonymous polls only (`non-anonymous polls can't be sent to channel chats`).
 
 Members vote with the `vote` test action, checked as Telegram's app checks a vote (TDLib's
 `set_poll_answer`): a closed poll, more than one option in a single-answer poll, an option that
@@ -828,13 +828,13 @@ carries `document`. A contact keeps its `vcard`.
 A photo lists its sizes as Telegram does, smallest first: one for each box of 90, 320, 800 and 1280
 pixels smaller than the image, then the image itself, or the image scaled to 2560 when it is larger.
 Each is scaled from the next larger one, with halves rounded down, so 1281x720 comes as 90x51,
-320x180, 800x449, 1280x719 and 1281x720. The image's size is read from a PNG, GIF or JPEG header,
-and is 800x800 when the header cannot be read. Each size has its own `file_id`, and sending any of
-them sends the whole photo. This server does not scale images: a smaller size downloads as the whole
-one, and its `file_size` is only its share of the bytes. A chat's new photo and a user's profile
-photos have one size here. A photo, live photo, video or animation keeps `has_spoiler` as
-`has_media_spoiler`, and `show_caption_above_media` while it has a caption; an edit that does not
-repeat `show_caption_above_media` puts the caption below again.
+320x180, 800x449, 1280x719 and 1281x720. The image's size is read from its header, and is 800x800
+when that cannot be read. Each size has its own `file_id`, and sending any of them sends the whole
+photo. This server does not scale images: a smaller size downloads as the whole one, and its
+`file_size` is only its share of the bytes. A chat's new photo and a user's profile photos have one
+size here. A photo, live photo, video or animation keeps `has_spoiler` as `has_media_spoiler`, and
+`show_caption_above_media` while it has a caption; an edit that does not repeat
+`show_caption_above_media` puts the caption below again.
 
 Telegram moves the coordinates a bot sends by up to a few meters: 48.85, 2.35 comes back as
 48.850013, 2.350002. No rule for it was found, so this server returns them as they were given;
@@ -879,10 +879,13 @@ first sender said, and needs the permission for that kind. A new upload of the s
 file with a new `file_unique_id`.
 
 A bot uploads photos of up to 10 MB and other files of up to 50 MB, and a photo's sides add up to at
-most 10000 with a ratio of at most 20, as the Bot API docs say; an image whose header this server
-cannot read passes, so a test may send any bytes as a photo, where Telegram answers
-`IMAGE_PROCESS_FAILED`. Wrong sides fail with `PHOTO_INVALID_DIMENSIONS`. Unverified: the error for
-the bytes, here `Request Entity Too Large` (413), which bots report. `getFile` on a file over 20 MB
+most 10000 with a ratio of at most 20, as the Bot API docs say, or it fails with
+`PHOTO_INVALID_DIMENSIONS`. A photo must be a JPEG, PNG, GIF, WebP or BMP image or an MP4 video, or
+it fails with `IMAGE_PROCESS_FAILED`; Telegram takes no HEIC, AVIF, TIFF or SVG, and no PNG cut
+short. Only the headers are read here, so an image damaged inside passes. An album's error names the
+item: `failed to send message #2 with the error message "IMAGE_PROCESS_FAILED"`. What a test posts
+as a person's photo, and a chat's photo, may be any bytes. Unverified: the error for too many bytes,
+here `Request Entity Too Large` (413), which bots report. `getFile` on a file over 20 MB
 fails with `file is too big`, as in the Bot API server.
 
 Telegram's docs: [sending files](https://core.telegram.org/bots/api#sending-files).

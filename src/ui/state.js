@@ -12,6 +12,7 @@ import {
   revokedBy,
   visibleTo,
 } from "./views.js";
+import { imageInfo } from "../images.js";
 import { richMessageText } from "../rich.js";
 
 // The parameters a call shows: what it asked for, never a secret, a raw
@@ -103,65 +104,6 @@ function integer(
     );
   }
   return number;
-}
-
-/** The image type and size of stored bytes, or null for anything else. */
-function imageInfo(bytes) {
-  const latin = (from, to) => bytes.toString("latin1", from, to);
-  if (bytes.length >= 24 && latin(0, 8) === "\x89PNG\r\n\x1a\n") {
-    return {
-      mime_type: "image/png",
-      width: bytes.readUInt32BE(16),
-      height: bytes.readUInt32BE(20),
-    };
-  }
-  if (bytes.length >= 10 && latin(0, 4) === "GIF8") {
-    return {
-      mime_type: "image/gif",
-      width: bytes.readUInt16LE(6),
-      height: bytes.readUInt16LE(8),
-    };
-  }
-  if (
-    bytes.length >= 3 &&
-    bytes[0] === 0xff &&
-    bytes[1] === 0xd8 &&
-    bytes[2] === 0xff
-  ) {
-    // A JPEG's frame header (SOF0 to SOF15, but not DHT, JPG or DAC) holds it.
-    for (let at = 2; at + 9 <= bytes.length && bytes[at] === 0xff; ) {
-      const marker = bytes[at + 1];
-      if (
-        marker >= 0xc0 &&
-        marker <= 0xcf &&
-        ![0xc4, 0xc8, 0xcc].includes(marker)
-      ) {
-        return {
-          mime_type: "image/jpeg",
-          width: bytes.readUInt16BE(at + 7),
-          height: bytes.readUInt16BE(at + 5),
-        };
-      }
-      at += 2 + bytes.readUInt16BE(at + 2);
-    }
-    return { mime_type: "image/jpeg", width: null, height: null };
-  }
-  if (bytes.length >= 30 && latin(0, 4) === "RIFF" && latin(8, 12) === "WEBP") {
-    const chunk = latin(12, 16);
-    let size = [null, null];
-    if (chunk === "VP8X") {
-      size = [1 + bytes.readUIntLE(24, 3), 1 + bytes.readUIntLE(27, 3)];
-    } else if (chunk === "VP8 ") {
-      size = [bytes.readUInt16LE(26) & 0x3fff, bytes.readUInt16LE(28) & 0x3fff];
-    } else if (chunk === "VP8L") {
-      size = [
-        1 + (bytes[21] | ((bytes[22] & 0x3f) << 8)),
-        1 + ((bytes[22] >> 6) | (bytes[23] << 2) | ((bytes[24] & 0x0f) << 10)),
-      ];
-    }
-    return { mime_type: "image/webp", width: size[0], height: size[1] };
-  }
-  return null;
 }
 
 /** The file_ids of the images a message shows: the largest size of each. */

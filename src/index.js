@@ -40,6 +40,7 @@ import {
   unparsableUrl,
   urlParts,
 } from "./links.js";
+import { imageSides, isPhoto } from "./images.js";
 import {
   readRichMessage,
   RichMessageError,
@@ -1303,34 +1304,6 @@ function guessMimeType(fileName) {
   return extension ? MIME_TYPES[extension] : undefined;
 }
 
-/**
- * An image's width and height from its PNG, GIF or JPEG header, or null when
- * the header is unreadable.
- */
-function imageSides(bytes) {
-  let size = null;
-  if (bytes.length >= 24 && bytes.toString("latin1", 1, 4) === "PNG") {
-    size = [bytes.readUInt32BE(16), bytes.readUInt32BE(20)];
-  } else if (bytes.length >= 10 && bytes.toString("latin1", 0, 4) === "GIF8") {
-    size = [bytes.readUInt16LE(6), bytes.readUInt16LE(8)];
-  } else if (bytes[0] === 0xff && bytes[1] === 0xd8) {
-    // A JPEG's frame header (SOF0 to SOF15, but not DHT, JPG or DAC) holds it.
-    for (let at = 2; at + 9 <= bytes.length && bytes[at] === 0xff; ) {
-      const marker = bytes[at + 1];
-      if (
-        marker >= 0xc0 &&
-        marker <= 0xcf &&
-        ![0xc4, 0xc8, 0xcc].includes(marker)
-      ) {
-        size = [bytes.readUInt16BE(at + 7), bytes.readUInt16BE(at + 5)];
-        break;
-      }
-      at += 2 + bytes.readUInt16BE(at + 2);
-    }
-  }
-  return size?.[0] && size[1] ? size : null;
-}
-
 // The boxes Telegram fits a photo into, largest first, beside the photo itself
 // (https://core.telegram.org/api/files#image-thumbnail-types), but for the
 // smallest: a box of 90 where that page says 100.
@@ -1365,23 +1338,29 @@ const MAX_UPLOAD = 50 * MB;
 const MAX_DOWNLOAD = 20 * MB;
 
 /**
- * Refuse an upload over the Bot API's limits, and a photo whose "width and
- * height must not exceed 10000 in total", with a "ratio [of] at most 20"
- * (https://core.telegram.org/bots/api#sendphoto). An image whose header is
- * unreadable passes, so a test may send any bytes; Telegram answers bytes that
- * are no image with IMAGE_PROCESS_FAILED. UNVERIFIED: the error for the size,
- * which the docs do not name; it is the one bots report.
+ * Refuse an upload over the Bot API's limits. UNVERIFIED: the error, which the
+ * docs do not name; it is the one bots report.
  */
 function requireUploadable(bytes, kind) {
   if (bytes.length > (kind === "photo" ? MAX_PHOTO_UPLOAD : MAX_UPLOAD)) {
     throw new TelegramError(413, "Request Entity Too Large");
   }
-  const sides = kind === "photo" ? imageSides(bytes) : null;
-  if (!sides) return;
+}
+
+/**
+ * Why Telegram's server refuses uploaded bytes as a photo, or null: they are
+ * no image it takes (isPhoto), or the "width and height must not exceed 10000
+ * in total", with a "ratio [of] at most 20"
+ * (https://core.telegram.org/bots/api#sendphoto).
+ */
+function photoProblem(bytes) {
+  if (!isPhoto(bytes)) return "IMAGE_PROCESS_FAILED";
+  const sides = imageSides(bytes);
+  if (!sides) return null;
   const [short, long] = sides.toSorted((a, b) => a - b);
-  if (short + long > 10_000 || long > 20 * short) {
-    throw new TelegramError(400, "Bad Request: PHOTO_INVALID_DIMENSIONS");
-  }
+  return short + long > 10_000 || long > 20 * short
+    ? "PHOTO_INVALID_DIMENSIONS"
+    : null;
 }
 
 /**
@@ -5725,6 +5704,23 @@ export async function startTestServer({
   }
 
   /**
+   * Refuse a photo a bot uploads that Telegram's server would (photoProblem).
+   * TDLib uploads a photo only after its own checks, so this comes after them.
+   * An album's error names the item by its number.
+   */
+  function requirePhoto(p, value, number = null) {
+    const named = namedFile(p, value);
+    const problem = Buffer.isBuffer(named) ? photoProblem(named) : null;
+    if (!problem) return;
+    throw new TelegramError(
+      400,
+      number === null
+        ? `Bad Request: ${problem}`
+        : `Bad Request: failed to send message #${number} with the error message "${problem}"`,
+    );
+  }
+
+  /**
    * What a sender says about the media it uploads, as the Bot API reads it:
    * sizes up to 10000 and durations up to a day, 0 meaning unsaid
    * (Client.cpp get_integer_arg, get_input_video, MAX_LENGTH, MAX_DURATION).
@@ -6319,12 +6315,11 @@ export async function startTestServer({
         p.media.media.startsWith("attach://")
           ? p[p.media.media.slice("attach://".length)]
           : null;
-      const photo = Buffer.isBuffer(attached) ? registerPhoto(attached) : null;
-      return sendFrom(p, caller, {
-        poll: {
-          ...poll,
-          ...(photo ? { media: { photo: photoSizes(photo) } } : {}),
-        },
+      return sendFrom(p, caller, () => {
+        if (!Buffer.isBuffer(attached)) return { poll };
+        requirePhoto(p, p.media.media);
+        const photo = photoSizes(registerPhoto(attached));
+        return { poll: { ...poll, media: { photo } } };
       });
     },
     // Bots get updates about the polls they stop and the polls they sent
@@ -7001,6 +6996,12 @@ export async function startTestServer({
                 400,
                 `Bad Request: ${alone} can't be mixed with other media types`,
               );
+            }
+          }
+          for (const [index, item] of items.entries()) {
+            if (item.type === "photo") requirePhoto(p, item.media, index + 1);
+            if (item.type === "live_photo") {
+              requirePhoto(p, item.photo, index + 1);
             }
           }
           const mediaGroupId =
@@ -8206,10 +8207,9 @@ export async function startTestServer({
           "New files can't be uploaded using the method",
         );
       }
-      return richMediaBlock(
-        sentFile(p, input.media, kind, caller, senderMeta(input)),
-        input.has_spoiler === true,
-      );
+      const file = sentFile(p, input.media, kind, caller, senderMeta(input));
+      if (kind === "photo") requirePhoto(p, input.media);
+      return richMediaBlock(file, input.has_spoiler === true);
     };
   }
 
@@ -8907,6 +8907,7 @@ export async function startTestServer({
       if (type === "video_note" && meta.length > 640) {
         throw new TelegramError(400, "Bad Request: wrong video note length");
       }
+      if (type === "photo") requirePhoto(p, p.photo);
       return {
         ...mediaFields(file.kind, file),
         ...fields,
@@ -9785,6 +9786,8 @@ export async function startTestServer({
           );
         }
       }
+      if (type === "photo") requirePhoto(p, input.media);
+      if (type === "live_photo") requirePhoto(p, input.photo);
       delete message.text;
       delete message.rich_message;
       delete message.entities;
