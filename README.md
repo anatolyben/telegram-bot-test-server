@@ -9,7 +9,7 @@ Develop and test your bot offline: no Telegram account, no phone number, no real
 [![npm](https://img.shields.io/npm/v/telegram-bot-test-server)](https://www.npmjs.com/package/telegram-bot-test-server)
 [![Dependencies: 0](https://img.shields.io/badge/dependencies-0-brightgreen)](https://github.com/anatolyben/telegram-bot-test-server/blob/main/package.json)
 [![License: MIT](https://img.shields.io/npm/l/telegram-bot-test-server)](https://github.com/anatolyben/telegram-bot-test-server/blob/main/LICENSE)
-[![Node >= 20](https://img.shields.io/node/v/telegram-bot-test-server)](https://github.com/anatolyben/telegram-bot-test-server/blob/main/package.json)
+[![Node >= 22](https://img.shields.io/node/v/telegram-bot-test-server)](https://github.com/anatolyben/telegram-bot-test-server/blob/main/package.json)
 
 <img src="https://raw.githubusercontent.com/anatolyben/telegram-bot-test-server/v0.13.1/docs/images/viewer-desktop.jpg"
   alt="The chat viewer: every chat in one feed, with the bot's calls and member changes beside the
@@ -76,7 +76,7 @@ It never talks to Telegram and runs as often as you like in CI.
 npm install --save-dev --save-exact telegram-bot-test-server
 ```
 
-Requires Node.js 20 or newer. No runtime dependencies. Everything lives in memory and is gone when
+Requires Node.js 22 or newer. No runtime dependencies. Everything lives in memory and is gone when
 the server stops. The control API answers anyone who can reach its port, so keep it on localhost.
 
 ---
