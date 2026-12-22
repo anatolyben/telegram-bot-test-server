@@ -29,9 +29,10 @@ function sortEntities(entities) {
 }
 
 // TDLib MessageEntity.cpp: fix_entities, split_entities, merge_new_entities.
-// Styles merge per type and split at continuous/blockquote boundaries; code,
-// pre and date_time (TDLib's pre entities) exclude styles. Overlapping
-// continuous entities and quotes are pruned.
+// Styles of one type merge, and all open styles split where another style, a
+// continuous entity or a quote starts and where the last two end; code, pre
+// and date_time (TDLib's pre entities) exclude styles. Overlapping continuous
+// entities and quotes are pruned.
 const STYLES = new Set([
   "bold",
   "italic",
@@ -70,6 +71,55 @@ function nonOverlapping(entities) {
     return true;
   });
 }
+/**
+ * TDLib's split_entities: the styles, sorted, cut around the sorted other
+ * entities. So "<b>a<i>b</i>c</b>" is bold "a", bold "bc" and italic "b".
+ */
+function splitStyles(styles, others) {
+  // The styles open at this point, by type: where each starts and ends.
+  const open = new Map();
+  const result = [];
+  let next = 0;
+  const flush = (offset) => {
+    for (const type of STYLES) {
+      const style = open.get(type);
+      if (!style || style.start >= offset) continue;
+      const end = Math.min(style.end, offset);
+      result.push({ type, offset: style.start, length: end - style.start });
+      if (style.end <= offset) open.delete(type);
+      else style.start = offset;
+    }
+  };
+  const addUntil = (offset) => {
+    for (; next < styles.length && styles[next].offset < offset; next += 1) {
+      const style = styles[next];
+      const same = open.get(style.type);
+      if (same && style.offset <= same.end) {
+        same.end = Math.max(same.end, endOf(style));
+      } else {
+        flush(style.offset);
+        open.set(style.type, { start: style.offset, end: endOf(style) });
+      }
+    }
+    flush(offset);
+  };
+  const nested = [];
+  const moveTo = (offset) => {
+    while (nested.length > 0 && offset >= endOf(nested.at(-1))) {
+      const inner = nested.pop();
+      const kept = result.length;
+      addUntil(endOf(inner));
+      if (CODE.has(inner.type)) result.length = kept;
+    }
+    addUntil(offset);
+  };
+  for (const other of others) {
+    moveTo(other.offset);
+    nested.push(other);
+  }
+  moveTo(Infinity);
+  return result;
+}
 function normalizeEntities(entities) {
   const quotes = nonOverlapping(
     entities.filter((entity) => QUOTES.has(entity.type)),
@@ -86,45 +136,10 @@ function normalizeEntities(entities) {
     ),
   );
   const base = sortEntities([...quotes, ...continuous]);
-  const styles = [];
-  for (const type of STYLES) {
-    const merged = [];
-    for (const entity of sortEntities(
-      entities.filter((entry) => entry.type === type),
-    )) {
-      const previous = merged.at(-1);
-      if (previous && entity.offset <= endOf(previous)) {
-        previous.length =
-          Math.max(endOf(previous), endOf(entity)) - previous.offset;
-      } else merged.push({ ...entity });
-    }
-    for (const entity of merged) {
-      const boundaries = [
-        ...new Set([
-          entity.offset,
-          endOf(entity),
-          ...base.flatMap((other) =>
-            [other.offset, endOf(other)].filter(
-              (offset) => entity.offset < offset && offset < endOf(entity),
-            ),
-          ),
-        ]),
-      ].sort((a, b) => a - b);
-      for (let i = 1; i < boundaries.length; i++) {
-        const piece = {
-          type,
-          offset: boundaries[i - 1],
-          length: boundaries[i] - boundaries[i - 1],
-        };
-        if (
-          !continuous.some(
-            (other) => CODE.has(other.type) && intersects(piece, other),
-          )
-        )
-          styles.push(piece);
-      }
-    }
-  }
+  const styles = splitStyles(
+    sortEntities(entities.filter((entity) => STYLES.has(entity.type))),
+    base,
+  );
   return sortEntities([...base, ...styles]);
 }
 function validateRanges(text, entities) {

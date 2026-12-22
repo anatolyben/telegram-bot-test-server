@@ -1173,6 +1173,58 @@ describe("formatting contract regressions", () => {
     ]);
   });
 
+  // What Telegram answered, recorded by test/live.test.js's calls.
+  it.each([
+    ["<b>aa<i>bb</i>cc</b>", "bold 0+2, bold 2+4, italic 2+2"],
+    ["<i>aa<b>bb</b></i>", "italic 0+2, bold 2+2, italic 2+2"],
+    ["<b>a</b><b>b</b><i>c</i>", "bold 0+2, italic 2+1"],
+    [
+      "<b>a<i>b<u>c</u>d</i>e</b>",
+      "bold 0+1, bold 1+1, italic 1+1, bold 2+3, italic 2+2, underline 2+1",
+    ],
+    [
+      "<b>a<i>b<code>c</code>d</i>e</b>",
+      "bold 0+1, bold 1+1, italic 1+1, code 2+1, bold 3+2, italic 3+1",
+    ],
+    [
+      '<blockquote><b>a<i>b<a href="https://example.com/">c</a>d</i></b></blockquote>',
+      "blockquote 0+4, bold 0+1, bold 1+1, italic 1+1, text_link 2+1, bold 2+1, italic 2+1, bold 3+1, italic 3+1",
+    ],
+    [
+      "<b>a <i>example.com</i> b</b>",
+      "bold 0+2, url 2+11, bold 2+11, italic 2+11, bold 13+2",
+    ],
+  ])("splits the styles of %s as Telegram does", async (text, expected) => {
+    const { api } = await setup();
+    const { result } = await api("sendMessage", {
+      chat_id: GROUP,
+      text,
+      parse_mode: "HTML",
+    });
+    expect(
+      result.entities
+        .map(({ type, offset, length }) => `${type} ${offset}+${length}`)
+        .join(", "),
+    ).toBe(expected);
+  });
+
+  it("splits explicit styles that cross", async () => {
+    const { api } = await setup();
+    const { result } = await api("sendMessage", {
+      chat_id: GROUP,
+      text: "abcdef",
+      entities: [
+        { type: "bold", offset: 0, length: 4 },
+        { type: "italic", offset: 2, length: 4 },
+      ],
+    });
+    expect(result.entities).toEqual([
+      { type: "bold", offset: 0, length: 2 },
+      { type: "italic", offset: 2, length: 4 },
+      { type: "bold", offset: 2, length: 2 },
+    ]);
+  });
+
   it("rejects crossed Markdown delimiters without posting", async () => {
     const { server, api } = await setup();
     const before = await server.getMessages(GROUP);
