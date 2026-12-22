@@ -909,6 +909,18 @@ it("keeps a running clock on real time plus the offset advanceTime adds, and dat
   ).rejects.toThrow("clock.offset must be whole milliseconds");
 });
 
+it("gives the people of two servers started together different ids", async () => {
+  const { fake: first } = await setup();
+  const ids = [];
+  for (let count = 0; count < 5; count += 1) ids.push(await first.createUser());
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const { fake: second, user } = await setup();
+  expect(ids).not.toContain(user);
+  expect(ids).not.toContain(await second.createUser());
+  // The most TDLib takes as a user's id.
+  expect(user).toBeLessThan(2 ** 40);
+});
+
 it("starts a running clock in the past with a negative offset, and dates messages there", async () => {
   const DAY = 86_400_000;
   const { fake, user } = await setup({ clock: { offset: -31 * DAY } });
