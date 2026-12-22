@@ -279,6 +279,57 @@ describe("what members post", () => {
     ).rejects.toThrow();
   });
 
+  it("sends the bot an album privately, one update for each file, in order", async () => {
+    const { fake, api, member } = await setup();
+    const hook = await startReceiver();
+    await api("setWebhook", { url: hook.url });
+
+    const album = await fake.sendDirectAlbum(member, [
+      {
+        type: "document",
+        bytes: BYTES,
+        fileName: "a.pdf",
+        mimeType: "application/pdf",
+      },
+      { type: "document", bytes: BYTES, fileName: "b.csv", caption: "read" },
+    ]);
+
+    const parts = hook
+      .ofType("message")
+      .filter((message) => message.media_group_id);
+    expect(parts.map((message) => message.message_id)).toEqual(
+      album.message_ids,
+    );
+    expect(parts).toMatchObject([
+      {
+        chat: { id: member, type: "private" },
+        media_group_id: album.media_group_id,
+        document: { file_name: "a.pdf", mime_type: "application/pdf" },
+      },
+      {
+        media_group_id: album.media_group_id,
+        document: { file_name: "b.csv" },
+        caption: "read",
+      },
+    ]);
+  });
+
+  it("groups documents and audio files only with their own kind", async () => {
+    const { fake, member } = await setup();
+    const file = (type) => ({ type, bytes: BYTES });
+    for (const kinds of [
+      ["photo", "document"],
+      ["audio", "document"],
+      ["photo", "voice"],
+    ]) {
+      await expect(
+        fake.sendDirectAlbum(member, kinds.map(file)),
+      ).rejects.toThrow(/album/);
+    }
+    await fake.sendDirectAlbum(member, ["audio", "audio"].map(file));
+    await fake.sendDirectAlbum(member, ["video", "photo"].map(file));
+  });
+
   it("delivers a member's edit as edited_message, only by its author", async () => {
     const { fake, api, member } = await setup();
     const hook = await startReceiver();

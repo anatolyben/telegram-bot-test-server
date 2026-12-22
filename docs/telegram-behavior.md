@@ -567,7 +567,9 @@ here.
 
 Besides text and photos, members post videos, animations (which carry a `document` too), stickers,
 voice notes, audio, video notes and documents, each needing its own permission (`can_send_videos`,
-`can_send_voice_notes`, ...), plus albums sharing a `media_group_id` and forwards with
+`can_send_voice_notes`, ...), plus albums sharing a `media_group_id` (photos and videos, or only
+documents, or only audio files, as [`sendMediaGroup`](https://core.telegram.org/bots/api#sendmediagroup)
+groups them), each file a message and an update of its own, and forwards with
 `forward_origin` (a user, a hidden user, a channel post, or a post made on behalf of a supergroup,
 with `type: "chat"` and an optional `author_signature`). Only a supergroup or a channel posts on its
 own behalf, so TDLib refuses a forward header from any other chat. An edit by the author reaches

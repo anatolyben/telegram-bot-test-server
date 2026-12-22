@@ -330,6 +330,15 @@ export interface PostedMessage {
   };
 }
 
+/** One file of an album a user posts. */
+export interface AlbumItem {
+  type: "photo" | "video" | "document" | "audio";
+  bytes: Uint8Array;
+  fileName?: string;
+  mimeType?: string;
+  caption?: string;
+}
+
 export interface NewChat {
   title?: string;
   /** Default "supergroup". A "group" is a basic group, without the -100 id prefix. */
@@ -1189,15 +1198,14 @@ export interface TelegramBotTestServer {
     userId: number,
     message: string | PostedMessage,
   ): Promise<number>;
-  /** The user posts 2 to 10 photos or videos as one album. */
+  /**
+   * The user posts 2 to 10 files as one album: photos and videos, or only
+   * documents, or only audio files, as Telegram groups them.
+   */
   postAlbum(
     chatId: number,
     userId: number,
-    items: Array<{
-      type: "photo" | "video";
-      bytes: Uint8Array;
-      caption?: string;
-    }>,
+    items: AlbumItem[],
     options?: { threadId?: number },
   ): Promise<{ media_group_id: string; message_ids: number[] }>;
   /**
@@ -1298,6 +1306,12 @@ export interface TelegramBotTestServer {
     message: string | Omit<PostedMessage, "sendAs">,
     options?: DirectChatOptions,
   ): Promise<number>;
+  /** The user sends the bot an album, as postAlbum does in a chat. */
+  sendDirectAlbum(
+    userId: number,
+    items: AlbumItem[],
+    options?: DirectChatOptions & { threadId?: number },
+  ): Promise<{ media_group_id: string; message_ids: number[] }>;
   /**
    * The user votes in a poll: option indexes, or an empty list to retract.
    * Refused as Telegram's app refuses it ("Can't answer closed poll", "Can't
