@@ -734,12 +734,13 @@ export function renderDraft(draft, ctx) {
       class: "tv-msg tv-draft",
       "data-kind": "draft",
       "data-draft-id": draft.draft_id,
+      "data-thread-id": draft.message_thread_id,
       "data-chat-key": ctx.key,
       "data-request-id": draft.request_id,
       "data-stopped": draft.stopped === true,
     },
     '<span class="tv-avatar-spacer" aria-hidden="true"></span>',
-    `<div class="tv-msg-body"><div class="tv-bubble tv-bubble--bot"><div class="tv-draft-label">draft${draft.stopped ? " · stopped" : ""}</div>${body}</div>${stop}</div>`,
+    `<div class="tv-msg-body"><div class="tv-bubble tv-bubble--bot"><div class="tv-draft-label">draft${draft.stopped ? " · stopped" : ""}</div>${topicLabel(ctx, draft.message_thread_id)}${body}</div>${stop}</div>`,
   );
 }
 
@@ -1627,10 +1628,7 @@ export function renderMessage(item, ctx, position = {}) {
   const forward = m.forward_origin
     ? `<div class="tv-forward">Forwarded from <strong>${escapeHtml(originName(m.forward_origin))}</strong></div>`
     : "";
-  const topic =
-    ctx.chat?.is_forum && m.message_thread_id != null
-      ? `<div class="tv-topic-label" data-topic-id="${escapeAttr(m.message_thread_id)}">${escapeHtml(topicName(ctx, m.message_thread_id))}</div>`
-      : "";
+  const topic = topicLabel(ctx, m.message_thread_id);
   const media = renderMedia(m, item, ctx);
   const text = m.text ?? m.caption ?? null;
   const entities = m.text != null ? m.entities : m.caption_entities;
@@ -1652,6 +1650,13 @@ export function renderMessage(item, ctx, position = {}) {
     .filter(Boolean)
     .join(" ");
   return `<div class="${classes.join(" ")}"${messageAttrs(item, ctx, null)}>${avatarHtml}<div class="tv-msg-body"><div class="${bubbleClass}">${context}${ephemeral}${header}${topic}${forward}${renderReply(item, ctx)}${media}${rich}${body}</div>${renderKeyboard(m.reply_markup)}</div></div>`;
+}
+
+/** The topic a forum's message or draft is in, above it. */
+function topicLabel(ctx, threadId) {
+  return ctx.chat?.is_forum && threadId != null
+    ? `<div class="tv-topic-label" data-topic-id="${escapeAttr(threadId)}">${escapeHtml(topicName(ctx, threadId))}</div>`
+    : "";
 }
 
 function topicName(ctx, threadId) {
@@ -2576,6 +2581,13 @@ const TYPE_LABELS = {
   private: "private",
   calls: "calls",
 };
+
+/** What a chat is called. A private chat with topics stays a private chat. */
+const typeLabel = (chat) =>
+  chat.is_forum && chat.type !== "private"
+    ? "forum"
+    : (TYPE_LABELS[chat.type] ?? chat.type);
+
 /**
  * A chat list row's second line: its latest item, a service message or an
  * event worded as the chat words it, a message after its author's name.
@@ -2651,7 +2663,7 @@ export function chatListEntries(
         : null;
     const title = entry.title ?? String(entry.id ?? entry.key);
     const badges = [
-      entry.is_forum ? "forum" : (TYPE_LABELS[entry.type] ?? entry.type),
+      typeLabel(entry),
       entry.migrated_to != null ? "upgraded" : null,
       bot?.deleted ? "deleted bot" : null,
     ].filter(Boolean);
@@ -2904,13 +2916,7 @@ export function renderPaneHeader(
     chat.title ??
     (column.ref === "calls" ? "Bot calls without a chat" : column.ref);
   const label = PANEL_LABELS[column.panel];
-  const kind = chat.type
-    ? chat.is_forum
-      ? "forum"
-      : (TYPE_LABELS[chat.type] ?? chat.type)
-    : missing
-      ? "not found"
-      : "";
+  const kind = chat.type ? typeLabel(chat) : missing ? "not found" : "";
   const members = entry?.member_count
     ? `${entry.member_count} ${entry.member_count === 1 ? "member" : "members"}`
     : null;

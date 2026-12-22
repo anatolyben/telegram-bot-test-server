@@ -596,6 +596,18 @@ export function createUiState(model) {
     return [...runs.values()];
   }
 
+  /** Whether a chat has topics, and which: a forum, or a private chat. */
+  function forumJson(chat) {
+    const topics = chat ? model.topics(chat) : null;
+    return {
+      is_forum: topics !== null,
+      topics: [...(topics ?? [])].map(([id, topic]) => ({
+        message_thread_id: id,
+        name: topic.name,
+      })),
+    };
+  }
+
   /** The page's description of the chat. */
   function chatJson(target) {
     if (target.kind === "all") {
@@ -638,8 +650,7 @@ export function createUiState(model) {
         id: target.userId,
         type: "private",
         title: fullName(target.user),
-        is_forum: false,
-        topics: [],
+        ...forumJson(target.chat),
         migrated_to: null,
         migrated_from: null,
         permissions: null,
@@ -655,13 +666,7 @@ export function createUiState(model) {
       id: chat.id,
       type: chat.type,
       title: chat.title,
-      is_forum: chat.topics != null,
-      topics: chat.topics
-        ? [...chat.topics].map(([id, topic]) => ({
-            message_thread_id: id,
-            name: topic.name,
-          }))
-        : [],
+      ...forumJson(chat),
       migrated_to: chat.migratedTo ?? null,
       migrated_from: chat.migratedFrom ?? null,
       permissions: chat.type === "channel" ? null : { ...chat.permissions },
@@ -1133,14 +1138,21 @@ export function createUiState(model) {
     }
     const page = pageJson(target, window, as, calls, read.membersLimit);
     // What the bot is still writing to the person (index.js sendDraft).
-    const draft =
-      target.kind === "private" && target.chat
-        ? model.draft(target.chat)
-        : null;
-    if (!draft) return page;
-    const { requestId, ...shown } = structuredClone(draft);
-    Object.assign(page.files, filesTable(imageIds(shown).filter(Boolean)));
-    return { ...page, draft: { ...shown, request_id: requestId } };
+    const drafts = (
+      target.kind === "private" && target.chat ? model.drafts(target.chat) : []
+    ).filter(
+      (draft) =>
+        read.topic === null ||
+        (draft.message_thread_id ?? "general") === read.topic,
+    );
+    if (drafts.length === 0) return page;
+    const shown = structuredClone(drafts).map(({ requestId, ...draft }) => ({
+      ...draft,
+      request_id: requestId,
+    }));
+    const images = shown.flatMap((draft) => imageIds(draft)).filter(Boolean);
+    Object.assign(page.files, filesTable(images));
+    return { ...page, drafts: shown };
   }
 
   /**

@@ -610,11 +610,11 @@ describe("the viewer", () => {
     const [, rich, reply] = page.items;
     expect(renderMessage(rich, drawn)).toContain('role="heading"');
     expect(renderMessage(reply, drawn)).toMatch(/tv-quote-text">Plan/);
-    expect(renderDraft(page.draft, drawn)).toMatch(/Thinking….*Stop/s);
+    expect(renderDraft(page.drafts[0], drawn)).toMatch(/Thinking….*Stop/s);
     const [call] = page.calls;
     expect(call.params.rich_message).toMatch(/^## Plan/);
     await send({ markdown: "**last**" });
-    expect((await read(`chats/${OWNER}`)).draft).toBeUndefined();
+    expect((await read(`chats/${OWNER}`)).drafts).toBeUndefined();
     const { chats } = await read("state");
     expect(chats.find((chat) => chat.type === "private").last.preview).toBe(
       "last",

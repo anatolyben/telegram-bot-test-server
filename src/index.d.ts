@@ -47,6 +47,16 @@ export interface TelegramBotTestServerOptions {
    */
   privacyMode?: boolean;
   /**
+   * The first bot runs in threaded mode: its private chats have topics. The
+   * bot can change it with setMySettings. Default false.
+   */
+  topicsEnabled?: boolean;
+  /**
+   * Users may create, rename and delete topics in their private chats with
+   * the first bot. Default false.
+   */
+  usersCreateTopics?: boolean;
+  /**
    * The first bot's Telegram Login client secret (its client id is the bot
    * id). Default: a random secret, readable from GET /_fake/bot.
    */
@@ -106,6 +116,8 @@ export type Poll = { id: string; [field: string]: unknown };
 /** What a bot is still writing to a user (sendMessageDraft, sendRichMessageDraft). */
 export interface MessageDraft {
   draft_id: number;
+  /** The topic it is shown in; absent outside every topic. */
+  message_thread_id?: number;
   /** A text draft's text; "" shows "Thinking…". */
   text?: string;
   entities?: MessageEntity[];
@@ -220,7 +232,10 @@ export interface PostedMessage {
   caption?: string;
   /** message_id this message replies to. */
   replyTo?: number;
-  /** Forum topic to post in; the message then replies to the topic's creation. */
+  /**
+   * Topic to post in. In a forum supergroup the message then replies to the
+   * topic's creation. Default: the topic of the message it replies to.
+   */
   threadId?: number;
   /** Anything besides a photo; a caption goes with every kind but stickers and video notes. */
   media?: {
@@ -863,6 +878,10 @@ export interface TelegramBotTestServer {
     loginClientSecret?: string;
     /** It runs in privacy mode, as the privacyMode option. Default false. */
     privacyMode?: boolean;
+    /** Its private chats have topics, as the topicsEnabled option. Default false. */
+    topicsEnabled?: boolean;
+    /** Users may create them, as the usersCreateTopics option. Default false. */
+    usersCreateTopics?: boolean;
   }): Promise<{ id: number; is_bot: true; username: string }>;
   /**
    * Delete a bot added with addBot: it leaves every chat it is in, and its
@@ -952,6 +971,28 @@ export interface TelegramBotTestServer {
     name: string,
     options?: { by?: number },
   ): Promise<{ message_thread_id: number; name: string }>;
+  /**
+   * The user creates a topic in their private chat with a bot in threaded
+   * mode; returns its message_thread_id. Without a name it is one their app
+   * opened for them, which the bot gets with is_name_implicit. Fails with
+   * BOT_FORUM_CREATE_FORBIDDEN when the bot does not let users create topics.
+   */
+  createDirectTopic(
+    userId: number,
+    options?: DirectChatOptions & { name?: string },
+  ): Promise<number>;
+  renameDirectTopic(
+    userId: number,
+    threadId: number,
+    name: string,
+    options?: DirectChatOptions,
+  ): Promise<{ message_thread_id: number; name: string }>;
+  /** The user deletes a topic with all its messages; the bot gets no update. */
+  deleteDirectTopic(
+    userId: number,
+    threadId: number,
+    options?: DirectChatOptions,
+  ): Promise<{ message_thread_id: number; deleted: true }>;
   failNext(rule: FailureRule): Promise<unknown>;
   clearFailures(): Promise<{ ok: true }>;
   /** Create a user; returns their id. */
@@ -1204,13 +1245,13 @@ export interface TelegramBotTestServer {
   ): Promise<number>;
   /**
    * The user sends the bot a direct message: text, or anything post() takes
-   * but threadId and sendAs (a photo, media, a caption, a reply, a forward, a
+   * but sendAs (a photo, media, a caption, a reply, a forward, a
    * poll, a contact, a location or an earlier file); returns the message_id.
    * Text that shows nothing once trimmed fails with MESSAGE_EMPTY.
    */
   sendDirectMessage(
     userId: number,
-    message: string | Omit<PostedMessage, "threadId" | "sendAs">,
+    message: string | Omit<PostedMessage, "sendAs">,
     options?: DirectChatOptions,
   ): Promise<number>;
   /**
@@ -1297,11 +1338,12 @@ export interface TelegramBotTestServer {
   ): Promise<{ exists: boolean; deleted: boolean; message?: Message }>;
   /**
    * The draft the bot shows in the user's private chat, or null: it goes
-   * after 30 seconds, or when the bot sends a message.
+   * after 30 seconds, or when the bot sends a message. Each topic has its
+   * own; without threadId, the one outside every topic.
    */
   getDraft(
     userId: number,
-    options?: DirectChatOptions,
+    options?: DirectChatOptions & { threadId?: number },
   ): Promise<MessageDraft | null>;
   /**
    * The user presses the draft's Stop button: the bot gets a
@@ -1310,7 +1352,7 @@ export interface TelegramBotTestServer {
    */
   stopDraft(
     userId: number,
-    options?: DirectChatOptions,
+    options?: DirectChatOptions & { threadId?: number },
   ): Promise<{ draft_id: number }>;
   /** The user's private chat with the bot, newest first. */
   getDirectMessages(
