@@ -2096,7 +2096,10 @@ export async function startTestServer({
   // treat a repeated one as already handled; counters start from the clock so
   // a restarted fake does not repeat the previous run's ids.
   const startSeconds = Math.floor(clock.now() / 1000);
-  let nextUserId = 7_000_000_000 + startSeconds;
+  // In milliseconds: servers of one test run start within the same seconds, and
+  // their people and bots must differ too. The remainder keeps an id under
+  // 2^40, the most Telegram's server takes as a user's.
+  let nextUserId = 7_000_000_000 + (clock.now() % 1_000_000_000_000);
   let nextChatId = startSeconds;
   // Basic groups have their own ids: negative, without the -100 prefix.
   let nextBasicGroupId = 4_000_000_000 + (startSeconds % 100_000_000);
