@@ -442,6 +442,7 @@ const PHOTO_KINDS = new Set(["photo", "chat_photo"]);
 // (https://core.telegram.org/bots/api#rich-html-style, where the kinds and
 // the files they are shown with are listed).
 const RICH_MEDIA_EXTENSIONS = Object.freeze({
+  __proto__: null,
   jpg: "photo",
   jpeg: "photo",
   png: "photo",

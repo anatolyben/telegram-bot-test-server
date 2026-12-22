@@ -141,6 +141,31 @@ describe("Markdown", () => {
       markdown("see https://e.com", { skip_entity_detection: true }),
     ).toEqual([paragraph("see https://e.com")]);
   });
+
+  it("needs a space after a heading's hashes", () => {
+    expect(markdown("# News")).toEqual([
+      { type: "heading", text: "News", size: 1 },
+    ]);
+    expect(markdown("#news today")).toEqual([
+      paragraph([
+        { type: "hashtag", text: "#news", hashtag: "news" },
+        " today",
+      ]),
+    ]);
+    expect(markdown("one\n#tag\nthree")).toEqual([
+      paragraph([
+        "one ",
+        { type: "hashtag", text: "#tag", hashtag: "tag" },
+        " three",
+      ]),
+    ]);
+  });
+
+  it("finds no link that runs into code", () => {
+    expect(markdown("GET https://e.com/?q=`a`")).toEqual([
+      paragraph(["GET https://e.com/?q=", { type: "code", text: "a" }]),
+    ]);
+  });
 });
 
 describe("Markdown in <details> and <tg-collage>", () => {
@@ -335,6 +360,15 @@ describe("sendRichMessage", () => {
       type: "voice_note",
       voice_note: expect.objectContaining({ mime_type: "audio/ogg" }),
     });
+  });
+
+  it("takes a media URL whose extension is a JavaScript name", async () => {
+    const { send } = await setup();
+    const { ok, result } = await send({
+      markdown: "![x](https://e.com/a.constructor)",
+    });
+    expect(ok).toBe(true);
+    expect(result.rich_message.blocks[0].type).toBe("photo");
   });
 
   it("needs the right to send text and each kind of media", async () => {
