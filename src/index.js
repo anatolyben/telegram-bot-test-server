@@ -33,6 +33,15 @@ import {
   givenEntities,
   isEmptyText,
 } from "./formatting.js";
+import {
+  readRichMessage,
+  RichMessageError,
+  richMessageButtons,
+  richMessageMedia,
+  richMessageText,
+  richTextString,
+  UnsettledRichCase,
+} from "./rich.js";
 import { lookup } from "node:dns/promises";
 import http from "node:http";
 import https from "node:https";
@@ -237,7 +246,35 @@ const OBJECT_PARAMS = new Set([
   "entities",
   "caption_entities",
   "reaction",
+  "rich_message",
+  "added_user_ids",
+  "menu_button",
+  "rights",
 ]);
+// The colors of a topic's icon
+// (https://core.telegram.org/bots/api#createforumtopic).
+const TOPIC_COLORS = new Set([
+  0x6fb9f0, 0xffd67e, 0xcb86db, 0x8eee98, 0xff93b2, 0xfb6f5f,
+]);
+const TOPIC_COLOR = 0x6fb9f0;
+// The texts a bot sets about itself, one per language, and their longest
+// lengths (https://core.telegram.org/bots/api#setmyname and after).
+const BOT_TEXTS = Object.freeze({
+  name: { method: "setMyName", max: 64 },
+  description: { method: "setMyDescription", max: 512 },
+  short_description: { method: "setMyShortDescription", max: 120 },
+});
+// The bot settings of setMySettings this server has in one state only.
+const FIXED_SETTINGS = Object.freeze({
+  supports_inline_queries: false,
+  needs_inline_query_location: false,
+  can_connect_to_business: true,
+  supports_guest_queries: false,
+  can_communicate_with_bots: false,
+});
+// How long a message draft stays on the user's screen
+// (https://core.telegram.org/bots/api#sendmessagedraft).
+const DRAFT_MS = 30_000;
 
 // The administrator rights promoteChatMember sets, in the order Telegram's
 // Bot API server writes them (json_store_administrator_rights).
@@ -401,6 +438,27 @@ const FILE_TYPES = Object.freeze({
 // every other kind may stand in for any other (FileManager::check_input_file_id).
 const PHOTO_KINDS = new Set(["photo", "chat_photo"]);
 
+// The kind of file a rich message's media URL gives, by its extension
+// (https://core.telegram.org/bots/api#rich-html-style, where the kinds and
+// the files they are shown with are listed).
+const RICH_MEDIA_EXTENSIONS = Object.freeze({
+  __proto__: null,
+  jpg: "photo",
+  jpeg: "photo",
+  png: "photo",
+  webp: "photo",
+  gif: "animation",
+  mp4: "video",
+  mov: "video",
+  mp3: "audio",
+  m4a: "audio",
+  ogg: "voice",
+  oga: "voice",
+  opus: "voice",
+  pdf: "document",
+  zip: "document",
+});
+
 // The fields of a Bot API payload that hold a file_id, which differs per bot.
 const FILE_ID_FIELDS = new Set(["file_id", "small_file_id", "big_file_id"]);
 
@@ -433,6 +491,7 @@ const CHANNEL_UPDATES = Object.freeze({
 // so they come first.
 const CONTENT_FIELDS = Object.freeze([
   "text",
+  "rich_message",
   "animation",
   "audio",
   "document",
@@ -454,9 +513,14 @@ const CAPTIONED_CONTENT = Object.freeze([
 ]);
 // Content a bot can edit (TDLib is_editable_message_content), and what
 // editMessageMedia can replace (can_edit_message_media).
-const EDITABLE_CONTENT = Object.freeze(["text", ...CAPTIONED_CONTENT]);
+const EDITABLE_CONTENT = Object.freeze([
+  "text",
+  "rich_message",
+  ...CAPTIONED_CONTENT,
+]);
 const MEDIA_EDITABLE_CONTENT = Object.freeze([
   "text",
+  "rich_message",
   "photo",
   "video",
   "animation",
@@ -709,6 +773,25 @@ function numberParam(value, fallback) {
   return value != null && value !== "" && Number.isFinite(number)
     ? number
     : fallback;
+}
+
+/**
+ * TDLib's reason for a refusal as the Bot API server words it after "Bad
+ * Request: ": its first letter small, unless the second is a capital too
+ * (Client.cpp fail_query_with_error).
+ */
+function lowerFirst(reason) {
+  return /^[A-Z](?![A-Z])/.test(reason)
+    ? reason[0].toLowerCase() + reason.slice(1)
+    : reason;
+}
+
+/** A message's buttons, top to bottom: a rich message's own come first. */
+function messageButtons(message) {
+  return [
+    ...richMessageButtons(message.rich_message),
+    ...(message.reply_markup?.inline_keyboard?.flat() ?? []),
+  ];
 }
 
 /** The field that gives an inline keyboard button its action, if any. */
@@ -1733,6 +1816,48 @@ function botLink(url) {
   return null;
 }
 
+/**
+ * What a managed bot creation request link asks for: the manager bot, and
+ * the username and name it suggests
+ * (https://core.telegram.org/api/links#managed-bot-creation-request-links).
+ * The app appends "bot" to a suggested username that does not end in it.
+ * Returns null for any other link.
+ */
+function managedBotLink(url) {
+  const link = String(url);
+  let manager;
+  let username;
+  let args;
+  if (/^tg:/i.test(link)) {
+    const query = urlQuery(link.slice(3).replace(/^\/\//, ""));
+    if (query.path.length !== 1 || query.path[0] !== "newbot") return null;
+    args = new Map(query.args);
+    manager = args.get("manager");
+    username = args.get("username");
+  } else {
+    if (unparsableUrl(link)) return null;
+    const parts = urlParts(link);
+    const host = parts.host.toLowerCase().replace(/^www\./, "");
+    const query = urlQuery(parts.query);
+    if (
+      !["t.me", "telegram.me", "telegram.dog"].includes(host) ||
+      query.path[0] !== "newbot" ||
+      query.path.length > 3
+    ) {
+      return null;
+    }
+    args = new Map(query.args);
+    [, manager, username] = query.path;
+  }
+  if (!manager) return null;
+  return {
+    manager,
+    username:
+      username && !/bot$/i.test(username) ? `${username}bot` : username || null,
+    name: args.get("name") || null,
+  };
+}
+
 function readBody(request) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -1797,6 +1922,9 @@ export async function startTestServer({
   botName = "Example Bot",
   supportsJoinRequestQueries = false,
   privacyMode = false,
+  topicsEnabled = false,
+  usersCreateTopics = false,
+  managesBots = false,
   chats: chatConfigs = [],
   publicChats = [],
   unimplemented: unimplementedMode = "error",
@@ -1898,6 +2026,9 @@ export async function startTestServer({
     joinRequestQueries = false,
     loginClientSecret: secret,
     privacy = false,
+    topics = false,
+    userTopics = false,
+    manages = false,
   }) {
     const id = Number(String(token).split(":")[0]);
     if (!Number.isSafeInteger(id) || !String(token).includes(":")) {
@@ -1943,6 +2074,29 @@ export async function startTestServer({
       // Privacy mode, as BotFather sets it: in a group where it is not an
       // administrator, the bot gets only some messages (privacyRecipient).
       privacyMode: privacy === true,
+      // Threaded mode, as BotFather or setMySettings sets it: the bot's
+      // private chats have topics (topicsOf), which users may also make with
+      // usersCreateTopics. The sidebar is only how an app shows them.
+      topicsEnabled: topics === true,
+      usersCreateTopics: userTopics === true,
+      topicSidebar: false,
+      // Bot management mode, as BotFather or setMySettings sets it: people
+      // may create bots this one manages (createManagedBot).
+      managesBots: manages === true,
+      // What it says of itself (BOT_TEXTS), by language; its name for every
+      // other language is first_name.
+      texts: {
+        name: new Map(),
+        description: new Map(),
+        short_description: new Map(),
+      },
+      // Its menu button: for every user, and for those with one of their own.
+      menuButton: { type: "commands" },
+      userMenuButtons: new Map(),
+      // The rights it suggests when added as an administrator, by kind of chat.
+      defaultRights: { supergroup: null, channel: null },
+      // Whether people may add the bot to groups.
+      canJoinGroups: true,
       // The Telegram Login client secret BotFather shows for the bot.
       loginClientSecret:
         typeof secret === "string" && secret !== ""
@@ -1961,6 +2115,9 @@ export async function startTestServer({
     joinRequestQueries: supportsJoinRequestQueries,
     loginClientSecret,
     privacy: privacyMode,
+    topics: topicsEnabled,
+    userTopics: usersCreateTopics,
+    manages: managesBots,
   });
   // Join request queries awaiting answerChatJoinRequestQuery, by query id.
   const joinQueries = new Map();
@@ -2375,6 +2532,11 @@ export async function startTestServer({
         );
       }
     }
+    return JSON.stringify([type, chatId, userId, languageParam(p)]);
+  }
+
+  /** A language_code: empty or two lower-case letters (validate_bot_language_code). */
+  function languageParam(p) {
     const language = String(p.language_code ?? "");
     if (language !== "" && !/^[a-z]{2}$/.test(language)) {
       throw new TelegramError(
@@ -2382,7 +2544,130 @@ export async function startTestServer({
         "Bad Request: invalid language code specified",
       );
     }
-    return JSON.stringify([type, chatId, userId, language]);
+    return language;
+  }
+
+  /**
+   * setMyName, setMyDescription or setMyShortDescription: the text for one
+   * language, or for every language without its own. An empty text removes it.
+   * No source gives Telegram's answer to a text that is too long, or to
+   * removing the name every other language falls back to.
+   */
+  function setBotText(caller, field, p) {
+    const { method, max } = BOT_TEXTS[field];
+    const language = languageParam(p);
+    const text = String(p[field] ?? "");
+    if ([...text].length > max) {
+      throw unimplementedCase(`${method} longer than ${max} characters`);
+    }
+    if (field === "name" && language === "") {
+      if (text === "") throw unimplementedCase("setMyName without a name");
+      caller.first_name = text;
+    } else if (text === "") {
+      caller.texts[field].delete(language);
+    } else {
+      caller.texts[field].set(language, text);
+    }
+    return true;
+  }
+
+  /**
+   * The text people with that language see. UNVERIFIED: that a language
+   * without its own gets the text for every other language, rather than an
+   * empty one; the Bot API calls it the "current" one "for the given user
+   * language".
+   */
+  function botText(caller, field, p) {
+    const texts = caller.texts[field];
+    return {
+      [field]:
+        texts.get(languageParam(p)) ??
+        (field === "name" ? caller.first_name : (texts.get("") ?? "")),
+    };
+  }
+
+  /**
+   * A MenuButton, read as Client::get_bot_menu_button reads it and checked as
+   * TDLib checks it (BotMenuButton.cpp set_menu_button,
+   * LinkManager::check_link).
+   */
+  function menuButton(value) {
+    const button = jsonParam(value, "menu button");
+    if (button === undefined) return { type: "default" };
+    const refuse = (reason) => new TelegramError(400, `Bad Request: ${reason}`);
+    let text;
+    let url;
+    try {
+      if (!isObject(button)) throw new Error("MenuButton must be an Object");
+      const type = requiredString(button, "type");
+      if (type === "default" || type === "commands") return { type };
+      if (type !== "web_app") {
+        throw new Error("MenuButton has unsupported type");
+      }
+      text = requiredString(button, "text");
+      if (button.web_app === undefined) {
+        throw new Error(`Can't find field "web_app"`);
+      }
+      if (!isObject(button.web_app)) {
+        throw new Error(`Field "web_app" must be of type Object`);
+      }
+      url = requiredString(button.web_app, "url");
+    } catch (error) {
+      throw refuse(`can't parse menu button: ${error.message}`);
+    }
+    text = cleanInput(text);
+    if (text === "") throw refuse("menu button text must be non-empty");
+    // It takes HTTPS links alone, checked once the URL can be read.
+    const checked = checkLink(url);
+    const scheme = /^(tg|ton|tonsite):(\/\/)?/i.exec(url)?.[0] ?? "";
+    const invalid =
+      unparsableUrl(url.slice(scheme.length)) ??
+      (/^https:/i.test(url) ? checked.error : "Only HTTPS links are allowed");
+    if (invalid) {
+      throw refuse(`menu button Web App URL '${url}' is invalid: ${invalid}`);
+    }
+    return { type: "web_app", text, web_app: { url: checked.url } };
+  }
+
+  /** The user chat_id names for a menu button, or null for every user. */
+  function menuUser(p, caller) {
+    if (p.chat_id === undefined || p.chat_id === "") return null;
+    const id = userIdParam(p.chat_id, "chat_id");
+    if (!knowsUser(id, caller)) {
+      throw new TelegramError(400, "Bad Request: user not found");
+    }
+    return id;
+  }
+
+  /**
+   * The default administrator rights for supergroups or channels, read as
+   * Client::get_chat_administrator_rights reads them: rights such a chat does
+   * not have are dropped, and any right brings can_manage_chat
+   * (DialogParticipant.cpp AdministratorRights). None clears them all.
+   */
+  function defaultRights(value, type) {
+    const rights = jsonParam(value, "ChatAdministratorRights") ?? {};
+    const refuse = (reason) =>
+      new TelegramError(
+        400,
+        `Bad Request: can't parse ChatAdministratorRights: ${reason}`,
+      );
+    if (!isObject(rights)) {
+      throw refuse("ChatAdministratorRights must be an Object");
+    }
+    const wrong = nonBoolean(rights, ADMIN_RIGHTS);
+    if (wrong) throw refuse(`Field "${wrong}" must be of type Boolean`);
+    const chat = { type };
+    const kept = dropRightsChatLacks(
+      chat,
+      Object.fromEntries(
+        ADMIN_RIGHTS.map((right) => [right, rights[right] === true]),
+      ),
+    );
+    if (Object.values(kept).some(Boolean)) kept.can_manage_chat = true;
+    return Object.fromEntries(
+      chatAdminRights(chat).map((right) => [right, kept[right]]),
+    );
   }
 
   function chatObject(chat) {
@@ -2622,7 +2907,7 @@ export async function startTestServer({
   }
 
   /** Refuse a bot's send the way Telegram does when it may not post there. */
-  function requireCanSend(chat, caller) {
+  function requireCanSend(chat, caller, what = "text messages") {
     // A private chat is the caller's own with the user (botChat). One opened
     // only for a join request stays open while the request may be answered.
     if (chat.type === "private") {
@@ -2651,7 +2936,7 @@ export async function startTestServer({
     ) {
       throw new TelegramError(
         400,
-        "Bad Request: not enough rights to send text messages to the chat",
+        `Bad Request: not enough rights to send ${what} to the chat`,
       );
     }
   }
@@ -2664,12 +2949,46 @@ export async function startTestServer({
     return clampedInteger(p.message_thread_id, 0, 0, 2 ** 31 - 1);
   }
 
-  /** A send into a forum names a topic that exists, or none (General). */
+  /**
+   * A chat's topics by id, or null when it has none: a forum supergroup's,
+   * or, in threaded mode, those of a bot's private chat with a user ("bot
+   * forums", https://core.telegram.org/api/forum). Both sides see the same
+   * topics, each its own private chat's.
+   */
+  function topicsOf(chat) {
+    if (chat.type !== "private") return chat.topics ?? null;
+    const record =
+      [...bots.values()].find((each) => each.id === chat.botId) ??
+      deletedBots.get(chat.botId);
+    return record?.topicsEnabled ? (chat.topics ?? new Map()) : null;
+  }
+
+  /**
+   * A send into a forum names a topic that exists, or none (General). In a
+   * private chat any topic id is looked up, and none is found while the bot
+   * is not in threaded mode (Client.cpp check_message_topic, which answers
+   * every failure of getForumTopic so).
+   */
   function requireTopic(chat, threadId) {
-    if (!threadId || !chat.topics) return;
-    if (!chat.topics.has(Number(threadId))) {
+    if (!threadId) return;
+    const topics = topicsOf(chat);
+    if (!topics && chat.type !== "private") return;
+    if (!topics?.has(Number(threadId))) {
       throw new TelegramError(400, "Bad Request: message thread not found");
     }
+  }
+
+  /**
+   * The topic of a message that answers `replied` and names no topic itself:
+   * the answered message's, as Telegram finds it from reply_to_msg_id
+   * (https://core.telegram.org/api/forum#interacting-within-topics, where
+   * top_msg_id only stands in for a message deleted meanwhile).
+   */
+  function threadOfReply(chat, replied) {
+    return replied?.is_topic_message &&
+      topicsOf(chat)?.has(replied.message_thread_id)
+      ? replied.message_thread_id
+      : 0;
   }
 
   /**
@@ -2677,12 +2996,194 @@ export async function startTestServer({
    * writing (Client.cpp process_close_forum_topic_query and its kin), then
    * TDLib refuses a chat that is no forum (ForumTopicManager.cpp is_forum).
    */
-  function forumChat(p, caller) {
+  function forumChat(p, caller, { privateToo = false } = {}) {
     const chat = botChat(p.chat_id, caller);
-    if (!chat.topics) {
+    if (!topicsOf(chat)) {
       throw new TelegramError(400, "Bad Request: the chat is not a forum");
     }
+    if (chat.type === "private" && !privateToo) {
+      throw new TelegramError(
+        400,
+        "Bad Request: the chat is not a supergroup forum",
+      );
+    }
     return chat;
+  }
+
+  /**
+   * A topic's name as TDLib sends it: cleaned as a chat title and cut to 128
+   * characters (clean_name with MAX_FORUM_TOPIC_TITLE_LENGTH).
+   */
+  function topicTitle(name) {
+    const title = trimSpaces(
+      stripEmpty(name, 128).replace(/[ \n\u00a0]+/g, " "),
+    );
+    if (!title) {
+      throw new TelegramError(400, "Bad Request: name must be non-empty");
+    }
+    return title;
+  }
+
+  /**
+   * Creates a topic: a service message, whose id is the topic's
+   * (https://core.telegram.org/api/forum). `implicit` marks a name its maker
+   * did not choose. The first message of a new account would get id 1, the
+   * General topic's, so a topic never takes that one here.
+   */
+  function addTopic(chat, creator, name, { implicit = false } = {}) {
+    if (
+      chat.type === "private" &&
+      (accountMessageIds.get(Number(chat.botId)) ?? 1) === 1
+    ) {
+      takeMessageId(chat);
+    }
+    const message = addMessage(chat, creator, {
+      forum_topic_created: {
+        name,
+        icon_color: TOPIC_COLOR,
+        ...(implicit ? { is_name_implicit: true } : {}),
+      },
+      is_topic_message: true,
+    });
+    message.message_thread_id = message.message_id;
+    (chat.topics ??= new Map()).set(message.message_id, {
+      name,
+      creatorId: creator.id,
+      ...(implicit ? { implicit: true } : {}),
+    });
+    return message;
+  }
+
+  /**
+   * createForumTopic, in a forum supergroup or a private chat (TDLib
+   * create_forum_topic). The bot gets the service message of its own topic
+   * too (Client.cpp need_skip_update_message keeps messageForumTopicCreated).
+   * UNVERIFIED: the color of a topic made without one; here the first of the
+   * six the Bot API docs list. Not modeled, as in editTopic: custom emoji
+   * icons; and the answer to a color not listed is in no source.
+   */
+  function createTopic(p, caller) {
+    const chat = botChat(p.chat_id, caller, { send: true });
+    if (!topicsOf(chat)) {
+      throw new TelegramError(400, "Bad Request: the chat is not a forum");
+    }
+    if (
+      chat.type !== "private" &&
+      !hasRight(chat, caller.id, "can_manage_topics")
+    ) {
+      // TDLib lets a plain member through where the chat's permissions allow
+      // everyone to make topics; the Bot API docs ask for an administrator.
+      if (chat.permissions?.can_manage_topics) {
+        throw unimplementedCase(
+          "createForumTopic without can_manage_topics where members may create topics",
+        );
+      }
+      throw new TelegramError(
+        400,
+        "Bad Request: not enough rights to create a topic",
+      );
+    }
+    const name = topicTitle(String(p.name ?? ""));
+    const color = clampedInteger(p.icon_color, 0, 0, 1_000_000_000);
+    if (color > 0xffffff) {
+      throw new TelegramError(400, "Bad Request: invalid icon color specified");
+    }
+    if (color !== 0 && !TOPIC_COLORS.has(color)) {
+      throw unimplementedCase("createForumTopic with an icon_color not listed");
+    }
+    if (emojiIdParam(p.icon_custom_emoji_id) !== "0") {
+      throw unimplementedCase("createForumTopic with icon_custom_emoji_id");
+    }
+    const message = addTopic(chat, caller, name);
+    if (color !== 0) message.forum_topic_created.icon_color = color;
+    void emit("message", message, pairRecipients(chat));
+    return {
+      message_thread_id: message.message_id,
+      name,
+      icon_color: message.forum_topic_created.icon_color,
+    };
+  }
+
+  /**
+   * Deletes a topic with all its messages, its creation message included
+   * (https://core.telegram.org/api/forum), and the draft shown in it.
+   */
+  function removeTopic(chat, id, deletion) {
+    for (const entry of chat.messages.values()) {
+      if (
+        !entry.deleted &&
+        (entry.message.message_id === id ||
+          entry.message.message_thread_id === id)
+      ) {
+        entry.deleted = true;
+        entry.deletion = deletion;
+      }
+    }
+    chat.topics.delete(id);
+    chat.drafts?.delete(id);
+    messageRewrites += 1;
+    appliedCheckpoint();
+    waits.notify();
+  }
+
+  /**
+   * setMySettings (Bot API 10.3): every setting named changes, or none does.
+   * A setting this server does not model is taken when it asks for what the
+   * server does anyway, and is otherwise reported as unimplemented.
+   */
+  function changeSettings(record, p) {
+    const given = (name) => p[name] !== undefined;
+    if (
+      given("callback_query_mode") &&
+      !["default", "auto", "inline"].includes(p.callback_query_mode)
+    ) {
+      throw new TelegramError(
+        400,
+        "Bad Request: unsupported callback query mode specified",
+      );
+    }
+    const share = clampedInteger(
+      p.inline_feedback_share_denominator,
+      0,
+      -(2 ** 31),
+      2 ** 31 - 1,
+    );
+    if (![0, 1, 10, 100, 1000].includes(share)) {
+      throw new TelegramError(
+        400,
+        "Bad Request: invalid share denominator specified",
+      );
+    }
+    const unmodeled = Object.keys(FIXED_SETTINGS).find(
+      (name) => given(name) && isTrue(p[name]) !== FIXED_SETTINGS[name],
+    );
+    const other =
+      unmodeled ??
+      (share !== 0
+        ? "inline_feedback_share_denominator"
+        : given("inline_query_placeholder") && p.inline_query_placeholder !== ""
+          ? "inline_query_placeholder"
+          : (p.callback_query_mode ?? "default") !== "default"
+            ? "callback_query_mode"
+            : null);
+    if (other) throw unimplementedCase(`setMySettings with ${other}`);
+    const set = (name, change) => {
+      if (given(name)) change(isTrue(p[name]));
+    };
+    set("can_join_groups", (on) => (record.canJoinGroups = on));
+    set("can_read_all_group_messages", (on) => (record.privacyMode = !on));
+    set("supports_join_request_queries", (on) => {
+      record.joinRequestQueries = on;
+    });
+    set("has_topics_enabled", (on) => (record.topicsEnabled = on));
+    set("allows_users_to_create_topics", (on) => {
+      record.usersCreateTopics = on;
+    });
+    set("has_topic_sidebar", (on) => (record.topicSidebar = on));
+    set("can_manage_bots", (on) => (record.managesBots = on));
+    appliedCheckpoint();
+    waits.notify();
+    return true;
   }
 
   /**
@@ -2731,6 +3232,13 @@ export async function startTestServer({
         "Bad Request: invalid forum topic identifier specified",
       );
     }
+    if (chat.type === "private") {
+      // The bot manages every topic of its private chats, needing no right
+      // (https://core.telegram.org/api/forum#managing-topics).
+      const topic = topicsOf(chat)?.get(id);
+      if (!topic) throw new TelegramError(400, "Bad Request: TOPIC_ID_INVALID");
+      return topic;
+    }
     const topic = forumTopic(chat, id);
     const creator = id !== 1 && topic != null && topic.creatorId === caller.id;
     if (hasRight(chat, caller.id, right) || (creator && creatorMay)) {
@@ -2764,7 +3272,7 @@ export async function startTestServer({
       ...fields,
       ...(id !== 1 ? { message_thread_id: id, is_topic_message: true } : {}),
     });
-    void emit("message", message);
+    void emit("message", message, pairRecipients(chat));
   }
 
   /**
@@ -2799,8 +3307,7 @@ export async function startTestServer({
 
   /**
    * Renames a topic (TDLib edit_forum_topic): an empty name keeps it, and
-   * with no icon either nothing is sent. The name is cleaned as a chat title
-   * and cut to 128 characters (clean_name with MAX_FORUM_TOPIC_TITLE_LENGTH).
+   * with no icon either nothing is sent (topicTitle cleans the name).
    * Telegram answers TOPIC_NOT_MODIFIED to a change to nothing new, and
    * GENERAL_MODIFY_ICON_FORBIDDEN to an icon for the General topic
    * (https://core.telegram.org/method/channels.editForumTopic).
@@ -2818,12 +3325,7 @@ export async function startTestServer({
       method,
     );
     const editTitle = name !== "";
-    const title = trimSpaces(
-      stripEmpty(name, 128).replace(/[ \n\u00a0]+/g, " "),
-    );
-    if (editTitle && !title) {
-      throw new TelegramError(400, "Bad Request: name must be non-empty");
-    }
+    const title = editTitle ? topicTitle(name) : "";
     if (!editTitle && !editIcon) return true;
     if (editIcon && iconId !== "0") {
       throw unimplementedCase("editForumTopic with icon_custom_emoji_id");
@@ -2835,6 +3337,7 @@ export async function startTestServer({
       throw new TelegramError(400, "Bad Request: TOPIC_NOT_MODIFIED");
     }
     topic.name = title;
+    delete topic.implicit;
     topicService(chat, caller, id, { forum_topic_edited: { name: title } });
     return true;
   }
@@ -2859,7 +3362,8 @@ export async function startTestServer({
    * topic goes to the General topic.
    */
   function requireOpenTopic(chat, userId, threadId, refuse) {
-    if (!chat.topics) return;
+    // Topics of private chats can't be closed.
+    if (!chat.topics || chat.type === "private") return;
     const topic = forumTopic(chat, threadId || 1);
     if (
       topic?.closed &&
@@ -2901,8 +3405,13 @@ export async function startTestServer({
       );
     }
     requirePinRights(chat, caller);
-    if (!chat.topics) {
+    if (!topicsOf(chat)) {
       throw new TelegramError(400, "Bad Request: chat doesn't have topics");
+    }
+    if (chat.type === "private" && !chat.topics?.has(id)) {
+      throw unimplementedCase(
+        "unpinning the messages of no topic of a private chat",
+      );
     }
     const inTopic = (messageId) => {
       const message = chat.messages.get(messageId)?.message;
@@ -3458,7 +3967,7 @@ export async function startTestServer({
     // Serialised now, so later state changes cannot rewrite a sent update.
     const body = `{"update_id":${updateId},${JSON.stringify(type)}:${seenBy(record, inviteLinkSeenBy(record, payload))}}`;
     // Telegram keeps an update for a day after it happened, a button press
-    // for 150 seconds (the timeouts of telegram-bot-api's add_update calls).
+    // or a stopped draft for 150 seconds (the timeouts of telegram-bot-api's add_update calls).
     const happened =
       type === "business_connection"
         ? now()
@@ -3474,7 +3983,9 @@ export async function startTestServer({
     sentUpdates.set(updateKey(record.id, updateId), {
       record,
       body,
-      expiresAt: type === "callback_query" ? now() + 150 : happened + 86_400,
+      expiresAt: ["callback_query", "stopped_message_generation"].includes(type)
+        ? now() + 150
+        : happened + 86_400,
       queue: webhookQueue(type, payload, updateId),
       type,
       chatId,
@@ -3540,10 +4051,14 @@ export async function startTestServer({
         return queue(payload.chat.id, 8);
       case "business_connection":
         return queue(payload.user.id, 10);
+      case "managed_bot":
+        return queue(payload.user.id, 13);
       case "business_message":
       case "edited_business_message":
       case "deleted_business_messages":
         return queue(payload.chat.id, 11);
+      case "stopped_message_generation":
+        return queue(payload.chat.id, 15);
       case "poll":
         return queue(payload.id);
       case "poll_answer":
@@ -4132,6 +4647,15 @@ export async function startTestServer({
   function setBotMembership(chat, record, { status, rights, actor }) {
     const before = memberStatus(chat, record.id);
     const wasIn = isInChat(chat, record.id);
+    if (
+      !record.canJoinGroups &&
+      !wasIn &&
+      ["administrator", "member"].includes(status) &&
+      chat.type !== "channel"
+    ) {
+      // https://core.telegram.org/method/channels.inviteToChannel
+      throw new TelegramError(400, "BOT_GROUPS_BLOCKED");
+    }
     const botsBefore = botsIn(chat);
     chat.members.set(record.id, { status, ...(rights ? { rights } : {}) });
     const after = chatMemberObject(chat, record.id);
@@ -4285,6 +4809,209 @@ export async function startTestServer({
     return memberChanged(chat, target.id, current, actor).then(() => after);
   }
 
+  /** A bot token as BotFather makes one: the bot's id and a new secret. */
+  function newToken(botId) {
+    return `${botId}:${randomBytes(26).toString("base64url")}`;
+  }
+
+  /**
+   * A person creates a bot that another bot manages, as their app does it
+   * (https://core.telegram.org/api/bots/managed-bots): from the manager's
+   * t.me/newbot link, from a request_managed_bot button it sent them, or with
+   * a name and username alone. They may change what the link or button
+   * suggests. The bot is theirs, and the manager gets managed_bot; for a
+   * button it then gets the managed_bot_created message too
+   * (https://core.telegram.org/bots/api#keyboardbuttonrequestmanagedbot). The
+   * refusals are bots.checkUsername's and bots.createBot's. UNVERIFIED: which
+   * comes first when several apply. Not modeled: how many bots a person may
+   * own (BOT_CREATE_LIMIT_EXCEEDED), and the other endings a Premium user's
+   * username may have.
+   */
+  async function createManagedBot(user, body) {
+    if (user.is_bot) {
+      throw new TelegramError(400, "Only a person can create a bot");
+    }
+    let manager = requireBot(body.manager_id || bot.id);
+    let suggested = {};
+    if (body.link != null) {
+      suggested = managedBotLink(body.link);
+      if (!suggested) {
+        throw new TelegramError(400, "The link is not a t.me/newbot link");
+      }
+      manager = [...bots.values()].find(
+        (record) =>
+          record.username.toLowerCase() === suggested.manager.toLowerCase(),
+      );
+      if (!manager) {
+        throw new TelegramError(
+          400,
+          `The link's manager @${suggested.manager} is no bot of this server`,
+        );
+      }
+    }
+    const chat = privateChatOf(user.id, manager.id);
+    if (body.message_id != null) {
+      const entry = chat?.messages.get(Number(body.message_id));
+      const requests = (!entry?.deleted && entry?.managedBotRequests) || [];
+      suggested =
+        body.request_id == null && requests.length === 1
+          ? requests[0]
+          : requests.find(({ id }) => id === Number(body.request_id));
+      if (!suggested) {
+        throw new TelegramError(
+          400,
+          requests.length > 1 && body.request_id == null
+            ? "The message has several request_managed_bot buttons: give request_id"
+            : "The message has no such request_managed_bot button",
+        );
+      }
+    }
+    if (!manager.managesBots) {
+      throw new TelegramError(400, "MANAGER_PERMISSION_MISSING");
+    }
+    const name = trimSpaces(String(body.name ?? suggested.name ?? ""));
+    if (name === "" || [...name].length > 64) {
+      throw new TelegramError(400, "NAME_INVALID");
+    }
+    const username = String(body.username ?? suggested.username ?? "").replace(
+      /^@/,
+      "",
+    );
+    if (username.length < 5 || !validUsername(username)) {
+      throw new TelegramError(400, "USERNAME_INVALID");
+    }
+    if (!/bot$/i.test(username)) {
+      throw new TelegramError(400, "USERNAME_SUFFIX_MISSING");
+    }
+    const taken = username.toLowerCase();
+    if (
+      publicByUsername.has(taken) ||
+      [...users.values()].some(
+        (other) =>
+          !other.deleted &&
+          String(other.username ?? "").toLowerCase() === taken,
+      )
+    ) {
+      throw new TelegramError(400, "USERNAME_OCCUPIED");
+    }
+    const record = addBot({
+      token: newToken(nextUserId++),
+      username,
+      firstName: name,
+      // "Privacy mode is enabled by default for all bots"
+      // (https://core.telegram.org/bots/features#privacy-mode).
+      privacy: true,
+    });
+    record.ownerId = user.id;
+    record.managerId = manager.id;
+    // Who besides the owner may use the bot, or null for everyone
+    // (setManagedBotAccessSettings).
+    record.allowedUsers = null;
+    const handed = [managedBotChanged(record)];
+    if (body.message_id != null) {
+      const message = addMessage(chat, user, {
+        managed_bot_created: { bot: userObject(record) },
+      });
+      handed.push(emit("message", message, pairRecipients(chat)));
+    }
+    await Promise.all(handed);
+    return { ...userObject(record), token: record.token };
+  }
+
+  /** Tells a bot's manager it was created or changed (ManagedBotUpdated). */
+  function managedBotChanged(record) {
+    const manager = [...bots.values()].find(
+      (candidate) => candidate.id === record.managerId,
+    );
+    waits.notify();
+    if (!manager) return Promise.resolve();
+    return emitTo(manager, "managed_bot", {
+      user: userObject(users.get(record.ownerId)),
+      bot: userObject(record),
+    });
+  }
+
+  /**
+   * The bot a manager's call names, checked as the Bot API server
+   * (check_user) and TDLib (UserManager::get_bot_data) check it. UNVERIFIED:
+   * BOT_INVALID, the one refusal bots.exportBotToken documents for a bot, for
+   * one that another bot or none manages.
+   */
+  function managedBot(p, caller) {
+    const id = userIdParam(p.user_id);
+    const record = [...bots.values()].find((candidate) => candidate.id === id);
+    if (record?.managerId === caller.id) return record;
+    if (!knowsUser(id, caller)) {
+      throw new TelegramError(400, "Bad Request: user not found");
+    }
+    const user = users.get(id);
+    throw new TelegramError(
+      400,
+      `Bad Request: ${user.deleted ? "user is deleted" : user.is_bot ? "BOT_INVALID" : "user is not a bot"}`,
+    );
+  }
+
+  /** added_user_ids, read as Client::get_user_ids reads it, at most 10. */
+  function addedUserIds(value) {
+    const refuse = (reason) => new TelegramError(400, `Bad Request: ${reason}`);
+    if (typeof value === "string") {
+      throw refuse("can't parse added_user_ids JSON object");
+    }
+    if (!Array.isArray(value)) {
+      throw refuse("expected an Array of user identifiers");
+    }
+    if (value.length > 10) throw refuse("too many user identifiers specified");
+    return value.map((id) => {
+      if (!["number", "string"].includes(typeof id)) {
+        throw refuse("user identifier must be a Number");
+      }
+      if (!/^-?\d+$/.test(String(id))) {
+        throw refuse("can't parse user identifier as a Number");
+      }
+      if (Number(id) <= 0) throw refuse("invalid user identifier specified");
+      return Number(id);
+    });
+  }
+
+  /**
+   * A bot gets a new token, from its manager (replaceManagedBotToken) or from
+   * its owner in BotFather. The old one stops working at once, as a deleted
+   * bot's does, and its webhook goes with it, while updates not confirmed yet
+   * wait for the new token: the Bot API server keeps a webhook by token and
+   * erases it once Telegram no longer accepts the token, but keeps the queue
+   * by bot (Client.cpp on_closed, ClientManager.cpp). The manager gets
+   * managed_bot. UNVERIFIED: that it also does when it replaced the token
+   * itself. The promise is of that update's delivery.
+   */
+  function replaceToken(record) {
+    if (record.token === botToken) {
+      throw new TelegramError(400, "the first bot's token can't be replaced");
+    }
+    bots.delete(record.token);
+    record.token = newToken(record.id);
+    bots.set(record.token, record);
+    closeAttempts(record, "cancelled");
+    record.webhook = null;
+    record.subscription = null;
+    wakePollers(record);
+    return managedBotChanged(record);
+  }
+
+  /**
+   * Refuses what a person does in their private chat with a bot whose access
+   * settings leave them out: "only selected users can access the bot", and its
+   * owner always. UNVERIFIED: what Telegram's app tells them.
+   */
+  function requireAccess(record, user) {
+    if (
+      record.allowedUsers &&
+      record.ownerId !== user.id &&
+      !record.allowedUsers.includes(user.id)
+    ) {
+      throw new TelegramError(403, "The bot's access is restricted");
+    }
+  }
+
   /**
    * The test deletes a bot it added. Its token stops working at once: every
    * call gets 401 Unauthorized, the Bot API server's answer once Telegram no
@@ -4303,6 +5030,8 @@ export async function startTestServer({
     const user = {
       ...userObject(record),
       photos: record.photos,
+      // Its private chats keep their topics (topicsOf).
+      topicsEnabled: record.topicsEnabled,
       deleted: true,
     };
     users.set(record.id, user);
@@ -4661,6 +5390,14 @@ export async function startTestServer({
       ...entryMarks(),
     };
     chat.messages.set(message.message_id, entry);
+    // The bot's message takes the place of its draft in the same topic, and a
+    // message of either side ends the answer the user stopped there. A service
+    // message, such as a topic's new name, does neither.
+    if (chat.type === "private" && contentType(message) !== null) {
+      const thread = fields.message_thread_id ?? 0;
+      if (from.id === chat.botId) chat.drafts?.delete(thread);
+      chat.stoppedDrafts?.delete(thread);
+    }
     if (chat.type === "group") viewMessageIds(chat, entry);
     // The last bot to send a message to the group hears general commands
     // in privacy mode (privacyRecipient). A service message its action made
@@ -5165,13 +5902,83 @@ export async function startTestServer({
   const methods = {
     getMe: (_p, caller) => ({
       ...userObject(caller),
-      can_join_groups: true,
+      can_join_groups: caller.canJoinGroups,
       can_read_all_group_messages: !caller.privacyMode,
       supports_inline_queries: false,
       supports_join_request_queries: caller.joinRequestQueries,
       // Every bot here can be connected to a business account.
       can_connect_to_business: true,
+      has_topics_enabled: caller.topicsEnabled,
+      has_topic_sidebar: caller.topicSidebar,
+      allows_users_to_create_topics: caller.usersCreateTopics,
+      can_manage_bots: caller.managesBots,
     }),
+    setMySettings: (p, caller) => changeSettings(caller, p),
+    setMyName: (p, caller) => setBotText(caller, "name", p),
+    getMyName: (p, caller) => botText(caller, "name", p),
+    setMyDescription: (p, caller) => setBotText(caller, "description", p),
+    getMyDescription: (p, caller) => botText(caller, "description", p),
+    setMyShortDescription: (p, caller) =>
+      setBotText(caller, "short_description", p),
+    getMyShortDescription: (p, caller) =>
+      botText(caller, "short_description", p),
+    setChatMenuButton: (p, caller) => {
+      const button = menuButton(p.menu_button);
+      const userId = menuUser(p, caller);
+      // The default type takes a user's own button away, and does nothing to
+      // the button for every user (https://core.telegram.org/api/bots/menu).
+      if (userId !== null) caller.userMenuButtons.set(userId, button);
+      else if (button.type !== "default") caller.menuButton = button;
+      return true;
+    },
+    getChatMenuButton: (p, caller) => {
+      const userId = menuUser(p, caller);
+      return userId === null
+        ? caller.menuButton
+        : (caller.userMenuButtons.get(userId) ?? { type: "default" });
+    },
+    setMyDefaultAdministratorRights: (p, caller) => {
+      const type = isTrue(p.for_channels) ? "channel" : "supergroup";
+      caller.defaultRights[type] = defaultRights(p.rights, type);
+      return true;
+    },
+    getMyDefaultAdministratorRights: (p, caller) => {
+      const type = isTrue(p.for_channels) ? "channel" : "supergroup";
+      return caller.defaultRights[type] ?? defaultRights(undefined, type);
+    },
+    getManagedBotToken: (p, caller) => managedBot(p, caller).token,
+    replaceManagedBotToken: (p, caller) => {
+      const record = managedBot(p, caller);
+      // Not awaited: a manager that calls this from its webhook would wait for
+      // an update that waits for the one it is answering.
+      void replaceToken(record);
+      return record.token;
+    },
+    getManagedBotAccessSettings: (p, caller) => {
+      const { allowedUsers } = managedBot(p, caller);
+      return {
+        is_access_restricted: allowedUsers !== null,
+        ...(allowedUsers?.length
+          ? { added_users: allowedUsers.map((id) => userObject(users.get(id))) }
+          : {}),
+      };
+    },
+    setManagedBotAccessSettings: (p, caller) => {
+      userIdParam(p.user_id);
+      const restricted = isTrue(p.is_access_restricted);
+      const added =
+        restricted && ![undefined, ""].includes(p.added_user_ids)
+          ? addedUserIds(p.added_user_ids)
+          : [];
+      const record = managedBot(p, caller);
+      for (const id of added) {
+        if (!knowsUser(id, caller)) {
+          throw new TelegramError(400, "Bad Request: user not found");
+        }
+      }
+      record.allowedUsers = restricted ? [...new Set(added)] : null;
+      return true;
+    },
     setWebhook: (p, caller) =>
       changeWebhook(caller, p, p.url == null ? "" : String(p.url)),
     deleteWebhook: (p, caller) => changeWebhook(caller, p, ""),
@@ -5443,8 +6250,15 @@ export async function startTestServer({
     },
     sendMessage: (p, caller) =>
       p.business_connection_id
-        ? sendBusinessMessage(p, caller)
+        ? sendBusinessMessage(p, caller, textFields(p))
         : sendFrom(p, caller, textFields(p)),
+    sendRichMessage: (p, caller) =>
+      p.business_connection_id
+        ? sendBusinessMessage(p, caller, richFields(p, caller))
+        : sendFrom(p, caller, richFields(p, caller), "the rich message"),
+    sendMessageDraft: (p, caller) => sendDraft(p, caller, draftText(p)),
+    sendRichMessageDraft: (p, caller) =>
+      sendDraft(p, caller, richFields(p, caller, { draft: true })),
     getBusinessConnection: (p, caller) =>
       businessConnectionObject(
         requireBusinessConnection(p.business_connection_id, caller),
@@ -5454,7 +6268,13 @@ export async function startTestServer({
     sendVideo: (p, caller) => sendMedia(p, caller, "video"),
     sendAnimation: (p, caller) => sendMedia(p, caller, "animation"),
     sendSticker: (p, caller) => sendMedia(p, caller, "sticker"),
-    editMessageText: (p, caller) => editMessage(p, caller, "text", textEdit(p)),
+    editMessageText: (p, caller) =>
+      editMessage(
+        p,
+        caller,
+        "text",
+        p.rich_message === undefined ? textEdit(p) : richEdit(p, caller),
+      ),
     editMessageReplyMarkup: (p, caller) =>
       editMessage(p, caller, "reply_markup", () => {}),
     editMessageCaption: (p, caller) =>
@@ -5467,7 +6287,9 @@ export async function startTestServer({
       editEphemeralMessage(
         p,
         caller,
-        ephemeralTextEdit(textFields(p, "Bad Request: MESSAGE_TOO_LONG")),
+        p.rich_message === undefined
+          ? ephemeralTextEdit(textFields(p, "Bad Request: MESSAGE_TOO_LONG"))
+          : ephemeralRichEdit(p, caller),
       ),
     editEphemeralMessageReplyMarkup: (p, caller) =>
       editEphemeralMessage(p, caller, () => {}, true),
@@ -5653,6 +6475,7 @@ export async function startTestServer({
     // Forum topics (Client.cpp process_*_forum_topic_query, which reads
     // message_thread_id with get_forum_topic_id, then TDLib's
     // ForumTopicManager).
+    createForumTopic: createTopic,
     closeForumTopic: (p, caller) =>
       toggleTopicClosed(
         forumChat(p, caller),
@@ -5687,7 +6510,7 @@ export async function startTestServer({
       ),
     editForumTopic: (p, caller) =>
       editTopic(
-        forumChat(p, caller),
+        forumChat(p, caller, { privateToo: true }),
         caller,
         topicParam(p),
         String(p.name ?? ""),
@@ -5695,16 +6518,22 @@ export async function startTestServer({
         emojiIdParam(p.icon_custom_emoji_id),
         "editForumTopic",
       ),
-    editGeneralForumTopic: (p, caller) =>
-      editTopic(
-        forumChat(p, caller),
+    editGeneralForumTopic: (p, caller) => {
+      const chat = forumChat(p, caller, { privateToo: true });
+      if (chat.type === "private") {
+        // TDLib passes it on, and no source gives Telegram's answer.
+        throw unimplementedCase("editGeneralForumTopic in a private chat");
+      }
+      return editTopic(
+        chat,
         caller,
         1,
         String(p.name ?? ""),
         false,
         "0",
         "editGeneralForumTopic",
-      ),
+      );
+    },
     // Hiding the General topic closes it too, as the Bot API docs say; its
     // service message is general_forum_topic_hidden, which TDLib makes of an
     // edit that hides (ForumTopicEditedData.cpp
@@ -5722,7 +6551,7 @@ export async function startTestServer({
     // topic can be deleted" (https://core.telegram.org/api/forum), but no
     // source gives Telegram's answer for the General topic.
     deleteForumTopic: (p, caller) => {
-      const chat = forumChat(p, caller);
+      const chat = forumChat(p, caller, { privateToo: true });
       const id = topicParam(p);
       if (id === 1) {
         throw unimplementedCase("deleteForumTopic with the General topic");
@@ -5736,20 +6565,7 @@ export async function startTestServer({
         "deleteForumTopic",
         false,
       );
-      for (const entry of chat.messages.values()) {
-        if (
-          !entry.deleted &&
-          (entry.message.message_id === id ||
-            entry.message.message_thread_id === id)
-        ) {
-          entry.deleted = true;
-          entry.deletion = deletionMark(caller, "deleteForumTopic");
-        }
-      }
-      chat.topics.delete(id);
-      messageRewrites += 1;
-      appliedCheckpoint();
-      waits.notify();
+      removeTopic(chat, id, deletionMark(caller, "deleteForumTopic"));
       return true;
     },
     // Unpins a topic's messages (TDLib unpin_all_dialog_messages: the
@@ -6113,7 +6929,7 @@ export async function startTestServer({
       }
       // Every item is read before the chat (get_input_message_contents).
       const items = jsonList(p.media, "media", "InputMedia", (item) => {
-        inputMediaType(p, item, true);
+        inputMediaType(p, item, { album: true });
         return item;
       });
       const types = items.map((item) => item.type);
@@ -6654,6 +7470,30 @@ export async function startTestServer({
   }
 
   /**
+   * The request_managed_bot buttons of a reply keyboard, read as
+   * Client::get_keyboard_button_type reads them.
+   */
+  function managedBotRequests(markup) {
+    return (markup?.keyboard ?? [])
+      .flat()
+      .filter((button) => isObject(button?.request_managed_bot))
+      .map(({ request_managed_bot: request }) => {
+        try {
+          return {
+            id: Number(requiredLong(request, "request_id")),
+            name: request.suggested_name || null,
+            username: request.suggested_username || null,
+          };
+        } catch (error) {
+          throw new TelegramError(
+            400,
+            `Bad Request: can't parse KeyboardButton: ${error.message}`,
+          );
+        }
+      });
+  }
+
+  /**
    * callback_data is 1-64 bytes (https://core.telegram.org/bots/api#inlinekeyboardbutton).
    * Telegram's servers, not the Bot API server, refuse longer data, so this
    * comes after the chat and message checks, as the message is stored.
@@ -6684,30 +7524,45 @@ export async function startTestServer({
 
   /**
    * Sends one message, or, when the content is a list, an album of them in
-   * one send (sendMessageAlbum).
+   * one send (sendMessageAlbum). `what` is what a bot that may not send is
+   * told it has no rights for.
    */
-  async function sendFrom(p, caller, fields) {
+  async function sendFrom(p, caller, fields, what) {
     const parameters = replyParameters(p);
     // Message.reply_markup only ever carries an inline keyboard; reply
     // keyboards and ForceReply are shown to the user, not echoed back. The
     // inline rows are read even when a reply keyboard wins.
     const inline = inlineMarkup(p.reply_markup);
     const keyboard = isReplyKeyboard(p.reply_markup);
+    const requests = keyboard ? managedBotRequests(p.reply_markup) : [];
     const markup = keyboard ? undefined : inline;
     const ephemeral = p.ephemeral_message_parameters;
     const chat = botChat(p.chat_id, caller, { send: true });
-    requireCanSend(chat, caller);
+    requireCanSend(chat, caller, what);
+    if (requests.length > 0) {
+      if (chat.type !== "private") {
+        throw new TelegramError(
+          400,
+          "Bad Request: managed bots can be requested in private chats only",
+        );
+      }
+      // Only for a bot that manages others; no source gives Telegram's refusal.
+      if (!caller.managesBots) {
+        throw unimplementedCase("request_managed_bot without can_manage_bots");
+      }
+    }
     requireTopic(chat, topicParam(p));
     // Checking the topic loads it into the bot's TDLib (Client.cpp
     // check_message_topic, getForumTopic), which then knows it.
-    const sentTopic = chat.topics?.get(topicParam(p));
+    const sentTopic = topicsOf(chat)?.get(topicParam(p));
     if (sentTopic && !sentTopic.knownTo?.includes(caller.id)) {
       (sentTopic.knownTo ??= []).push(caller.id);
     }
     const reply = replyFields(chat, p, caller, parameters);
+    const thread = topicParam(p) || threadOfReply(chat, reply.reply_to_message);
     // Content given as a function is read only now, after the chat and reply
     // checks, as TDLib reads a file or live location only when it sends.
-    const body = typeof fields === "function" ? fields() : fields;
+    const body = typeof fields === "function" ? fields(chat) : fields;
     // Telegram's server, not the Bot API server or TDLib, decides who may
     // get an ephemeral message, so that comes after their checks.
     const receiver =
@@ -6715,7 +7570,7 @@ export async function startTestServer({
         ? ephemeralReceiver(chat, caller, ephemeral, body)
         : null;
     requireButtonData(markup);
-    requireOpenTopic(chat, caller.id, topicParam(p), (text) => {
+    requireOpenTopic(chat, caller.id, thread, (text) => {
       throw new TelegramError(400, `Bad Request: ${text}`);
     });
     const bodies = Array.isArray(body) ? body : [body];
@@ -6725,14 +7580,18 @@ export async function startTestServer({
         ...item,
         ...reply,
         ...(markup ? { reply_markup: markup } : {}),
-        ...(topicParam(p) && chat.topics
-          ? { message_thread_id: topicParam(p), is_topic_message: true }
+        ...(thread && topicsOf(chat)
+          ? { message_thread_id: thread, is_topic_message: true }
           : {}),
         ...(isTrue(p.protect_content) ? { has_protected_content: true } : {}),
       };
       if (receiver) return addEphemeralMessage(chat, caller, receiver, content);
       const message = addMessage(chat, caller, content);
-      if (keyboard) chat.messages.get(message.message_id).replyKeyboard = true;
+      if (keyboard) {
+        const entry = chat.messages.get(message.message_id);
+        entry.replyKeyboard = true;
+        if (requests.length > 0) entry.managedBotRequests = requests;
+      }
       return message;
     });
     return Array.isArray(body) ? sent : sent[0];
@@ -6960,6 +7819,9 @@ export async function startTestServer({
    */
   function replyQuote(message, parameters) {
     if (parameters.quote == null || parameters.quote === "") return null;
+    if (message.rich_message) {
+      throw unimplementedCase("reply_parameters.quote of a rich message");
+    }
     const quote = formatOrFail(
       String(parameters.quote),
       parameters.quote_parse_mode,
@@ -7006,9 +7868,15 @@ export async function startTestServer({
    * The quote Telegram adds to a reply to another chat that chose none: the
    * replied message's text or caption, up to 1024 characters, with the
    * entities a quote keeps (TDLib RepliedMessageInfo.cpp and
-   * MessageQuote::create_automatic_quote).
+   * MessageQuote::create_automatic_quote). A rich message's is made of
+   * TextQuote.rich_texts, which this server does not make: the reply goes out
+   * without it, and the gap is reported.
    */
   function automaticQuote(message) {
+    if (message.rich_message) {
+      reportUnimplemented("the quote of a rich message from another chat");
+      return null;
+    }
     const original = quotable(message);
     if (!original.text) return null;
     const text = [...original.text].slice(0, QUOTE_LENGTH_MAX).join("");
@@ -7091,7 +7959,8 @@ export async function startTestServer({
   /**
    * ExternalReplyInfo for a reply to another chat: the message's origin, its
    * chat and id when the chat is a supergroup or a channel, and its media
-   * without the caption, or a text's link preview options (TDLib
+   * without the caption, or a text's link preview options; a rich message
+   * shows only in the quote (TDLib
    * RepliedMessageInfo.cpp, Client.cpp JsonExternalReplyInfo). A live photo
    * is live_photo alone, without the photo a message also carries.
    * https://core.telegram.org/bots/api#externalreplyinfo
@@ -7104,7 +7973,7 @@ export async function startTestServer({
         ? message.link_preview_options
           ? { link_preview_options: message.link_preview_options }
           : {}
-        : type
+        : type && type !== "rich_message"
           ? { [type]: message[type] }
           : {};
     return {
@@ -7164,6 +8033,279 @@ export async function startTestServer({
         ...(options ? { link_preview_options: options } : {}),
       };
     };
+  }
+
+  /**
+   * rich_message of a send, an edit or, with `draft`, a draft (Client.cpp
+   * get_input_rich_message). The Bot API server reads it with the request;
+   * the returned step makes the Message field once the chat is known.
+   */
+  function richFields(p, caller, { draft = false } = {}) {
+    // What rich.js refuses or does not know, as this server answers it.
+    const answered = (work) => {
+      try {
+        return work();
+      } catch (error) {
+        if (error instanceof RichMessageError) {
+          throw new TelegramError(
+            400,
+            `Bad Request: ${lowerFirst(error.message)}`,
+          );
+        }
+        if (error instanceof UnsettledRichCase) {
+          throw unimplementedCase(`rich_message with ${error.message}`);
+        }
+        throw error;
+      }
+    };
+    return answered(() => {
+      const given = jsonParam(p.rich_message, "rich message");
+      if (given === undefined) {
+        throw new RichMessageError("Rich message must be non-empty");
+      }
+      const make = readRichMessage(given, {
+        draft,
+        user: entityUser,
+        input: (input) => richInput(p, input, caller, draft),
+        source: richSource,
+      });
+      return (chat) => {
+        const message = answered(make);
+        if (chat) requireRichMediaRights(chat, caller, message);
+        return { rich_message: message };
+      };
+    });
+  }
+
+  /**
+   * A bot restricted from a kind of media can't send a rich message that has
+   * it (TDLib RichMessage::can_send).
+   */
+  function requireRichMediaRights(chat, caller, message) {
+    if (chat.type === "private") return;
+    const member = memberStatus(chat, caller.id);
+    if (member.status !== "restricted") return;
+    for (const type of richMessageMedia(message)) {
+      const { permission } =
+        type === "photo"
+          ? { permission: "can_send_photos" }
+          : MEMBER_MEDIA[type === "voice_note" ? "voice" : type];
+      if (member.permissions?.[permission] !== true) {
+        throw new TelegramError(
+          400,
+          "Bad Request: not enough rights to send the rich message to the chat",
+        );
+      }
+    }
+  }
+
+  /** A rich message's media block (RichBlockPhoto and the like) for a file. */
+  function richMediaBlock(file, spoiler) {
+    const type = file.kind === "voice" ? "voice_note" : file.kind;
+    if (
+      !["photo", "video", "animation", "audio", "voice_note", "document"].some(
+        (known) => known === type,
+      )
+    ) {
+      throw unimplementedCase(`rich_message with a ${type} file`);
+    }
+    return {
+      type,
+      [type]: mediaField(file.kind, file),
+      ...(spoiler && ["photo", "video", "animation"].includes(type)
+        ? { has_spoiler: true }
+        : {}),
+    };
+  }
+
+  /**
+   * An InputMedia in a rich message. It is read with the request
+   * (inputMediaType), and the returned step makes its block. A draft takes
+   * only files Telegram has (TDLib DialogActionManager::send_dialog_action).
+   */
+  function richInput(p, input, caller, draft) {
+    let type;
+    try {
+      type = inputMediaType(p, input, { voiceNotes: true });
+    } catch (error) {
+      throw new RichMessageError(error.message);
+    }
+    return () => {
+      const kind = type === "voice_note" ? "voice" : type;
+      const named = namedFile(p, input.media);
+      if (draft && (Buffer.isBuffer(named) || !files.has(named))) {
+        throw new RichMessageError(
+          "New files can't be uploaded using the method",
+        );
+      }
+      return richMediaBlock(
+        sentFile(p, input.media, kind, caller, senderMeta(input)),
+        input.has_spoiler === true,
+      );
+    };
+  }
+
+  /**
+   * The media a Markdown or HTML link names: tg://photo?id= and the like one
+   * of InputRichMessage.media, an HTTP URL a file Telegram fetches. This
+   * server fetches nothing: a one-byte file stands in for it, of the kind its
+   * extension says, or else its tag. UNVERIFIED: Telegram goes by the MIME
+   * type its fetch finds.
+   */
+  function richSource({ src, tag, spoiler }, media) {
+    const link = /^tg:\/\/(photo|video|document|audio)\?id=([^&#]*)$/i.exec(
+      src,
+    );
+    if (link) {
+      const found = media.get(link[2]);
+      const kinds = {
+        photo: ["photo"],
+        video: ["video", "animation"],
+        audio: ["audio", "voice_note"],
+        document: ["document"],
+      }[link[1].toLowerCase()];
+      if (!found || !kinds.includes(found.type)) {
+        throw unimplementedCase(`rich_message with ${src}, not in its media`);
+      }
+      const block = found.resolve();
+      const covered = ["photo", "video", "animation"].includes(block.type);
+      return spoiler && covered ? { ...block, has_spoiler: true } : block;
+    }
+    if (!/^https?:\/\//i.test(src) || unparsableUrl(src)) {
+      throw unimplementedCase(`rich_message with media from ${src}`);
+    }
+    const extension = /\.([a-z0-9]+)$/i.exec(src.replace(/[?#].*$/s, ""))?.[1];
+    const kind =
+      RICH_MEDIA_EXTENSIONS[extension?.toLowerCase()] ??
+      { video: "video", audio: "audio", "tg-document": "document" }[tag] ??
+      "photo";
+    return richMediaBlock(registerFile(Buffer.alloc(1), kind, {}), spoiler);
+  }
+
+  /** The text of a draft: up to 4096 characters, or none for "Thinking…". */
+  function draftText(p) {
+    const formatted = formatOrFail(
+      String(p.text ?? ""),
+      p.parse_mode,
+      p.entities,
+    );
+    return () => {
+      if (isEmptyText(formatted.text)) return { text: "" };
+      if ([...formatted.text].length > 4096) {
+        throw new TelegramError(400, "Bad Request: MESSAGE_TOO_LONG");
+      }
+      return {
+        text: formatted.text,
+        ...(formatted.entities.length > 0
+          ? { entities: formatted.entities }
+          : {}),
+      };
+    };
+  }
+
+  /**
+   * A bot shows the user a message it is still writing (sendMessageDraft,
+   * sendRichMessageDraft): no message, only what stands in the private chat
+   * for 30 seconds or until the bot sends one. Each topic has a draft of its
+   * own (https://core.telegram.org/bots/ai). A later draft replaces it.
+   * Elsewhere Telegram answers TEXTDRAFT_PEER_INVALID
+   * (https://core.telegram.org/method/messages.setTyping).
+   * UNVERIFIED: a draft the user stopped takes no further changes until the
+   * next message in its topic; Telegram documents only that the button stops
+   * further drafts, and the bot is answered True here. Two drafts with their own draft_id in one topic,
+   * which "not all Telegram clients" show, replace each other here.
+   */
+  function sendDraft(p, caller, read) {
+    const id = clampedInteger(p.draft_id, 0, -(2 ** 63), 2 ** 63);
+    const chat = botChat(p.chat_id, caller, { send: true });
+    requireCanSend(chat, caller);
+    const content = read();
+    if (chat.type !== "private") {
+      throw new TelegramError(400, "Bad Request: TEXTDRAFT_PEER_INVALID");
+    }
+    if (id === 0) throw unimplementedCase("a message draft with draft_id 0");
+    const thread = topicParam(p);
+    // Unlike a send, a draft's topic is checked by Telegram alone
+    // (Client.cpp process_send_message_draft_query).
+    if (thread && !topicsOf(chat)?.has(thread)) {
+      throw unimplementedCase("a message draft in a topic that does not exist");
+    }
+    if (chat.stoppedDrafts?.get(thread) !== id) {
+      (chat.drafts ??= new Map()).set(thread, {
+        ...(thread ? { message_thread_id: thread } : {}),
+        draft_id: id,
+        at: clock.now(),
+        requestId: execution.getStore()?.request_id ?? null,
+        ...content,
+        can_stop: isTrue(p.can_stop),
+        keep_on_stop: isTrue(p.keep_on_stop),
+        stopped: false,
+      });
+      scheduleDraftEnd(chat, thread);
+    }
+    appliedCheckpoint();
+    waits.notify();
+    return true;
+  }
+
+  /** Takes a draft away when its time is up, so that the viewer hears. */
+  function scheduleDraftEnd(chat, thread) {
+    const key = `draft:${privateKey(chat.id, chat.botId)}:${thread}`;
+    expiryTasks.get(key)?.();
+    expiryTasks.delete(key);
+    const draft = chat.drafts?.get(thread);
+    if (!draft) return;
+    const cancel = clock.schedule(
+      () => {
+        expiryTasks.delete(key);
+        if (!shownDraft(chat, thread)) chat.drafts.delete(thread);
+        waits.notify();
+      },
+      Math.max(0, draft.at + DRAFT_MS - clock.now()),
+      { passive: true },
+    );
+    expiryTasks.set(key, cancel);
+  }
+
+  /** The draft on the user's screen in a topic (0: in none), or null. */
+  function shownDraft(chat, thread) {
+    const draft = chat?.drafts?.get(thread);
+    return draft && clock.now() - draft.at < DRAFT_MS ? draft : null;
+  }
+
+  /** A draft as the control API shows it. */
+  function draftView(draft) {
+    if (!draft) return null;
+    const { at: _at, requestId: _request, ...view } = draft;
+    return structuredClone(view);
+  }
+
+  /**
+   * The user presses a draft's Stop button: the bot gets
+   * stopped_message_generation, and the draft goes unless the bot asked to
+   * keep it (https://core.telegram.org/bots/api#messagegenerationstopped).
+   */
+  async function stopDraft(chat, thread) {
+    const draft = shownDraft(chat, thread);
+    if (!draft?.can_stop || draft.stopped) {
+      throw new TelegramError(
+        400,
+        "The chat shows no draft with a Stop button",
+      );
+    }
+    (chat.stoppedDrafts ??= new Map()).set(thread, draft.draft_id);
+    if (draft.keep_on_stop) draft.stopped = true;
+    else chat.drafts.delete(thread);
+    waits.notify();
+    const record = [...bots.values()].find((each) => each.id === chat.botId);
+    if (record) {
+      await emitTo(record, "stopped_message_generation", {
+        chat: chatObject(chat),
+        ...(thread ? { message_thread_id: thread } : {}),
+        draft_id: draft.draft_id,
+      });
+    }
+    return { draft_id: draft.draft_id };
   }
 
   /**
@@ -7876,11 +9018,10 @@ export async function startTestServer({
   }
 
   /** The bot answers in a business chat, as the owner. */
-  function sendBusinessMessage(p, caller) {
-    const text = textFields(p);
+  function sendBusinessMessage(p, caller, read) {
     const markup = inlineMarkup(p.reply_markup);
     const { connection, userId } = businessReplyChat(p, caller);
-    const fields = text();
+    const fields = read();
     requireButtonData(markup);
     return addBusinessMessage(
       connection,
@@ -8145,7 +9286,7 @@ export async function startTestServer({
    * Whether a bot may make this kind of edit ("text", "caption", "media" or
    * "reply_markup") to a message it may edit (requireEditable), as TDLib's
    * can_edit_message and edit methods decide (MessagesManager.cpp). Text
-   * edits need a text message, caption edits media that takes a caption, and
+   * edits need a text or rich message, caption edits media that takes a caption, and
    * media edits media or text. Other content only has its inline keyboard
    * changed; an open poll counts as editable, since it can still be stopped,
    * and so does a live location during its live_period.
@@ -8171,7 +9312,7 @@ export async function startTestServer({
     if (!editable) {
       throw new TelegramError(400, "Bad Request: message can't be edited");
     }
-    if (kind === "text" && type !== "text") {
+    if (kind === "text" && !["text", "rich_message"].includes(type)) {
       throw new TelegramError(
         400,
         "Bad Request: there is no text in the message to edit",
@@ -8212,6 +9353,7 @@ export async function startTestServer({
       JSON.stringify([
         message.text,
         message.entities,
+        message.rich_message,
         message.caption,
         message.caption_entities,
         message.reply_markup,
@@ -8302,9 +9444,38 @@ export async function startTestServer({
     const text = textFields(p, "Bad Request: MESSAGE_TOO_LONG");
     return (message) => {
       const formatted = text();
+      delete message.rich_message;
       delete message.entities;
       delete message.link_preview_options;
       Object.assign(message, formatted);
+    };
+  }
+
+  /** editMessageText with rich_message, which replaces the whole message. */
+  function richEdit(p, caller) {
+    const read = richFields(p, caller);
+    return (message) => {
+      const fields = read();
+      delete message.text;
+      delete message.entities;
+      delete message.link_preview_options;
+      Object.assign(message, fields);
+    };
+  }
+
+  /**
+   * editEphemeralMessageText with rich_message. No source says what Telegram
+   * does with one for a media message.
+   */
+  function ephemeralRichEdit(p, caller) {
+    const edit = richEdit(p, caller);
+    return (message) => {
+      if (!["text", "rich_message"].includes(contentType(message))) {
+        throw unimplementedCase(
+          "editEphemeralMessageText with rich_message on a media message",
+        );
+      }
+      edit(message);
     };
   }
 
@@ -8337,8 +9508,9 @@ export async function startTestServer({
     return (message) => {
       const { text = "", entities, link_preview_options } = read();
       const type = contentType(message);
-      if (type === "text") {
+      if (type === "text" || type === "rich_message") {
         if (!text) return;
+        delete message.rich_message;
         delete message.entities;
         delete message.link_preview_options;
         Object.assign(message, {
@@ -8367,10 +9539,11 @@ export async function startTestServer({
    * The type of an InputMedia, read as Client::get_input_media reads it: the
    * caption's markup (TDLib checks its entities and length later), the type,
    * the file, a live photo's still photo, then whether the type can be sent
-   * this way; an album takes no animation. A problem throws an Error with the
-   * reason Telegram gives after "can't parse InputMedia: ".
+   * this way; an album takes no animation, and only a rich message a voice
+   * note. A problem throws an Error with the reason Telegram gives after
+   * "can't parse InputMedia: ".
    */
-  function inputMediaType(p, input, album = false) {
+  function inputMediaType(p, input, { album = false, voiceNotes } = {}) {
     if (!isObject(input)) throw new Error("expected an Object");
     if (input.caption != null && input.caption !== "") {
       try {
@@ -8390,7 +9563,9 @@ export async function startTestServer({
           : type === "animation" && album
             ? `type "${type}" can't be used in sendMediaGroup`
             : type === "voice_note"
-              ? `type "${type}" is not allowed`
+              ? voiceNotes
+                ? null
+                : `type "${type}" is not allowed`
               : !MEDIA_KINDS.includes(type)
                 ? `type "${type}" is unsupported`
                 : null;
@@ -8476,6 +9651,7 @@ export async function startTestServer({
         }
       }
       delete message.text;
+      delete message.rich_message;
       delete message.entities;
       delete message.link_preview_options;
       for (const kind of MEDIA_KINDS) delete message[kind];
@@ -8901,7 +10077,9 @@ export async function startTestServer({
 
   /** Whether a stored message matches a message wait's text and buttons. */
   function matchesContent(message, condition, pattern) {
-    const text = message.text ?? message.caption;
+    const text = message.rich_message
+      ? richMessageText(message.rich_message)
+      : (message.text ?? message.caption);
     if (condition.contains != null && !text?.includes(condition.contains)) {
       return false;
     }
@@ -8909,10 +10087,10 @@ export async function startTestServer({
     if (condition.buttonText == null && condition.buttonData == null) {
       return true;
     }
-    return (message.reply_markup?.inline_keyboard?.flat() ?? []).some(
+    return messageButtons(message).some(
       (button) =>
         (condition.buttonText == null ||
-          button.text === condition.buttonText) &&
+          richTextString(button.text) === condition.buttonText) &&
         (condition.buttonData == null ||
           button.callback_data === condition.buttonData),
     );
@@ -9572,6 +10750,11 @@ export async function startTestServer({
     epoch += 1;
     for (const chat of chats.values())
       for (const userId of chat.members.keys()) scheduleExpiry(chat, userId);
+    for (const chat of privateChats.values()) {
+      for (const thread of chat.drafts?.keys() ?? []) {
+        scheduleDraftEnd(chat, thread);
+      }
+    }
     waits.notify();
     return { restored: true, epoch };
   }
@@ -10078,6 +11261,9 @@ export async function startTestServer({
             joinRequestQueries: body.supports_join_request_queries === true,
             loginClientSecret: body.login_client_secret,
             privacy: body.privacy_mode === true,
+            topics: body.has_topics_enabled === true,
+            userTopics: body.allows_users_to_create_topics === true,
+            manages: body.can_manage_bots === true,
           }),
         );
       } catch (error) {
@@ -10089,7 +11275,15 @@ export async function startTestServer({
         ...userObject(record),
         webhook: record.webhook ? { url: record.webhook.url } : null,
         login_client_secret: record.loginClientSecret,
+        ...(record.managerId
+          ? { owner_id: record.ownerId, manager_id: record.managerId }
+          : {}),
       }));
+    }
+    if (resource === "bots" && id && sub === "token" && method === "POST") {
+      const record = requireBot(id);
+      await replaceToken(record);
+      return { token: record.token };
     }
     if (resource === "bots" && id && !sub && method === "DELETE") {
       return deleteBot(requireBot(id));
@@ -10466,6 +11660,27 @@ export async function startTestServer({
               }),
       };
     }
+    if (resource === "users" && id && sub === "draft") {
+      // What a bot is still writing to the user (sendMessageDraft).
+      requireUser(id);
+      const given = method === "GET" ? query : body;
+      const chat = privateChatOf(id, given.bot_id || bot.id);
+      const thread = topicParam(given);
+      if (method === "GET" && !subId)
+        return draftView(shownDraft(chat, thread));
+      if (method === "POST" && subId === "stop") return stopDraft(chat, thread);
+    }
+    if (resource === "users" && id && sub === "bots" && method === "POST") {
+      return createManagedBot(requireUser(id), body);
+    }
+    if (resource === "users" && id && sub === "topics") {
+      const user = requireUser(id);
+      const record = requireBot(
+        (method === "GET" ? query.bot_id : body.bot_id) || bot.id,
+      );
+      if (method !== "GET") requireAccess(record, user);
+      return directTopicControl(user, record, method, subId, parts[4], body);
+    }
     if (resource === "users" && id && sub === "dm") {
       // The user's private chat with one bot: bot_id names it, by default
       // the first bot. Only the user writing to the bot opens it; reading it
@@ -10476,6 +11691,7 @@ export async function startTestServer({
           ? bot
           : (deletedBots.get(Number(botParam)) ?? requireBot(botParam));
       const existing = privateChatOf(id, chatBot.id);
+      if (method === "POST") requireAccess(chatBot, requireUser(id));
       if (method === "GET" && !subId && isDmLogQuery(query)) {
         const user = requireUser(id);
         // Without bot_id, the log reads the user's one private chat: the
@@ -10531,13 +11747,14 @@ export async function startTestServer({
         if (!existing) throw new TelegramError(400, "Message not found");
         return vote(existing, requireUser(id), subId, body.option_ids);
       }
-      if (method === "POST" && !subId) {
+      if (method === "POST" && (!subId || subId === "album")) {
         requireUser(id);
         if (deletedBots.has(chatBot.id)) {
           throw new TelegramError(400, "Bad Request: bot not found");
         }
         const { bot_id: _bot, ...message } = body;
-        return post(messageChat(id, chatBot.id), {
+        const send = subId ? postAlbum : post;
+        return send(messageChat(id, chatBot.id), {
           ...message,
           user_id: Number(id),
         });
@@ -10707,12 +11924,7 @@ export async function startTestServer({
       if (name === null) {
         throw new TelegramError(400, "Bad Request: TOPIC_TITLE_EMPTY");
       }
-      const message = addMessage(chat, actor, {
-        forum_topic_created: { name, icon_color: 7322096 },
-        is_topic_message: true,
-      });
-      message.message_thread_id = message.message_id;
-      chat.topics.set(message.message_id, { name, creatorId: actor.id });
+      const message = addTopic(chat, actor, name);
       await emit("message", message);
       return { message_thread_id: message.message_id, name };
     }
@@ -10732,6 +11944,65 @@ export async function startTestServer({
   }
 
   /**
+   * The user creates, renames or deletes a topic of their private chat with a
+   * bot in threaded mode, which the bot must allow them to
+   * (https://core.telegram.org/api/forum#bot-forums). A topic without a name
+   * is one the user's app opened for a message written outside every topic:
+   * the bot sees is_name_implicit. UNVERIFIED: its name until the bot renames
+   * it; "New Chat" is what Telegram Desktop sends (Forum::reserveNewBotTopic).
+   */
+  async function directTopicControl(user, record, method, id, action, body) {
+    const existing = privateChatOf(user.id, record.id);
+    if (method === "GET" && !id) {
+      return [...((existing && topicsOf(existing)) ?? [])].map(
+        ([threadId, topic]) => ({
+          message_thread_id: threadId,
+          name: topic.name,
+          ...(topic.implicit ? { is_name_implicit: true } : {}),
+        }),
+      );
+    }
+    if (method !== "POST") {
+      throw new TelegramError(404, `Unknown topic control ${method}`);
+    }
+    if (!record.topicsEnabled) {
+      throw new TelegramError(400, "The chat is not a forum");
+    }
+    if (!record.usersCreateTopics) {
+      throw new TelegramError(403, "BOT_FORUM_CREATE_FORBIDDEN");
+    }
+    if (!id) {
+      const implicit = body.name == null;
+      const name = implicit ? "New Chat" : topicTitle(String(body.name));
+      const chat = messageChat(user.id, record.id);
+      const message = addTopic(chat, user, name, { implicit });
+      await emit("message", message, pairRecipients(chat));
+      return { message_thread_id: message.message_id, name };
+    }
+    const threadId = Number(id);
+    const topic = existing?.topics?.get(threadId);
+    if (!topic) throw new TelegramError(400, "TOPIC_ID_INVALID");
+    if (action === "delete") {
+      removeTopic(existing, threadId, deletionMark(user, null));
+      return { message_thread_id: threadId, deleted: true };
+    }
+    if (action !== "edit") {
+      throw new TelegramError(404, `Unknown topic control ${action}`);
+    }
+    const name = topicTitle(String(body.name ?? ""));
+    if (name === topic.name) throw new TelegramError(400, "TOPIC_NOT_MODIFIED");
+    topic.name = name;
+    delete topic.implicit;
+    const message = addMessage(existing, user, {
+      forum_topic_edited: { name },
+      message_thread_id: threadId,
+      is_topic_message: true,
+    });
+    await emit("message", message, pairRecipients(existing));
+    return { message_thread_id: threadId, name };
+  }
+
+  /**
    * A member presses an inline button: Telegram sends the bot a callback_query
    * and waits for its answer, which it hands back to the member. With
    * deliverTwice, the bot's webhook then gets the same update again, as
@@ -10742,7 +12013,7 @@ export async function startTestServer({
     if (!entry || entry.deleted) {
       throw new TelegramError(400, "MESSAGE_ID_INVALID");
     }
-    const buttons = entry.message.reply_markup?.inline_keyboard?.flat() ?? [];
+    const buttons = messageButtons(entry.message);
     if (
       !buttons.some((button) => button.callback_data === String(data ?? ""))
     ) {
@@ -10856,10 +12127,12 @@ export async function startTestServer({
         "Only the receiver of an ephemeral message sees it",
       );
     }
-    const buttons = entry.message.reply_markup?.inline_keyboard?.flat() ?? [];
+    const buttons = messageButtons(entry.message);
     let found;
     if (typeof button === "string") {
-      found = buttons.find((candidate) => candidate.text === button);
+      found = buttons.find(
+        (candidate) => richTextString(candidate.text) === button,
+      );
     } else if (Number.isInteger(button) && button >= 0) {
       found = buttons[button];
     } else {
@@ -10889,6 +12162,7 @@ export async function startTestServer({
       );
     if (!record) return { url };
     if (link.kind === "start") {
+      requireAccess(record, user);
       const text = link.parameter ? `/start ${link.parameter}` : "/start";
       const { message_id: messageId } = await post(
         messageChat(user.id, record.id),
@@ -11091,7 +12365,12 @@ export async function startTestServer({
     );
   }
 
-  /** A member posts 2 to 10 photos or videos as one album. */
+  /**
+   * A member posts 2 to 10 files as one album: photos and videos, or files of
+   * one other kind, as "documents and audio files can be only grouped in an
+   * album with messages of the same type"
+   * (https://core.telegram.org/bots/api#sendmediagroup).
+   */
   async function postAlbum(
     chat,
     { user_id: userId, items, message_thread_id },
@@ -11099,17 +12378,33 @@ export async function startTestServer({
     if (!Array.isArray(items) || items.length < 2 || items.length > 10) {
       throw new TelegramError(400, "an album needs 2 to 10 items");
     }
+    const kinds = new Set(items.map((item) => item?.type));
+    const albumKinds = ["photo", "video", "document", "audio"];
+    if ([...kinds].some((kind) => !albumKinds.includes(kind))) {
+      throw new TelegramError(
+        400,
+        "album items are photos, videos, documents or audio files",
+      );
+    }
+    if (kinds.size > 1 && (kinds.has("document") || kinds.has("audio"))) {
+      throw new TelegramError(
+        400,
+        "documents and audio files share an album only with their own kind",
+      );
+    }
     const mediaGroupId = String(nextMediaGroupId++);
     const ids = [];
     for (const item of items) {
-      if (!["photo", "video"].includes(item?.type)) {
-        throw new TelegramError(400, "album items are photos or videos");
-      }
       const { message_id: id } = await post(
         chat,
         {
           user_id: userId,
-          media: { type: item.type, base64: item.base64 },
+          media: {
+            type: item.type,
+            base64: item.base64,
+            file_name: item.file_name,
+            mime_type: item.mime_type,
+          },
           caption: item.caption,
           message_thread_id,
         },
@@ -11193,6 +12488,11 @@ export async function startTestServer({
     let allowed;
     let refusal = "Message can't be deleted for everyone";
     if (chat.type === "private") {
+      if (message.forum_topic_created && topicsOf(chat)) {
+        // UNVERIFIED: Telegram treats a topic whose first message is deleted
+        // as deleted (https://core.telegram.org/api/forum#managing-topics).
+        throw new TelegramError(400, "delete the topic with deleteDirectTopic");
+      }
       allowed = !(message.dice && now() - message.date < 86400);
     } else if (chat.type === "group") {
       const status = memberStatus(chat, user.id).status;
@@ -11362,7 +12662,10 @@ export async function startTestServer({
   ) {
     const user = requireUser(userId);
     requireTopic(chat, threadId);
-    requireOpenTopic(chat, user.id, Number(threadId) || 0, (text) => {
+    const replied = replyTo != null ? chat.messages.get(Number(replyTo)) : null;
+    const thread =
+      Number(threadId) || threadOfReply(chat, replied?.message ?? null);
+    requireOpenTopic(chat, user.id, thread, (text) => {
       throw new TelegramError(406, text);
     });
     // A contact, a location or a file posted again is a message of its own.
@@ -11457,13 +12760,12 @@ export async function startTestServer({
     if (forwardFrom) Object.assign(fields, forwardFields(forwardOrigin(forwardFrom)));
     // A message in a topic that answers nothing replies to the topic's
     // creation message (addMessage), which is how a bot learns its name.
-    const replied = replyTo != null ? chat.messages.get(Number(replyTo)) : null;
     if (replied) {
       const { reply_to_message: _nested, ...original } = replied.message;
       fields.reply_to_message = original;
     }
-    if (threadId && chat.topics) {
-      fields.message_thread_id = Number(threadId);
+    if (thread && topicsOf(chat)) {
+      fields.message_thread_id = thread;
       fields.is_topic_message = true;
     }
     const message = addMessage(chat, user, fields, sender);
@@ -11491,6 +12793,17 @@ export async function startTestServer({
     }
     const view = fileView(held.file);
     return view.kind === "live_photo" ? { ...view, kind: "video" } : view;
+  }
+
+  /** One file of an album, as the control API's request body has it. */
+  function albumItem({ type, bytes, fileName, mimeType, caption }) {
+    return {
+      type,
+      base64: Buffer.from(bytes ?? []).toString("base64"),
+      ...(fileName ? { file_name: fileName } : {}),
+      ...(mimeType ? { mime_type: mimeType } : {}),
+      ...(caption ? { caption } : {}),
+    };
   }
 
   /**
@@ -12759,6 +14072,11 @@ ${buttons}
       }
     },
     messageLogEntry,
+    topics: topicsOf,
+    drafts: (chat) =>
+      [...(chat.drafts?.keys() ?? [])]
+        .map((thread) => shownDraft(chat, thread))
+        .filter(Boolean),
     namedMessageIds,
     eventJson,
     fileBytes: (fileId) => files.get(String(fileId))?.file.data ?? null,
@@ -12864,6 +14182,9 @@ ${buttons}
       supportsJoinRequestQueries,
       loginClientSecret,
       privacyMode: privacy,
+      topicsEnabled: topics,
+      usersCreateTopics: userTopics,
+      managesBots: manages,
     } = {}) =>
       act("POST", "bots", {
         token,
@@ -12874,8 +14195,25 @@ ${buttons}
           ? { login_client_secret: loginClientSecret }
           : {}),
         privacy_mode: privacy === true,
+        has_topics_enabled: topics === true,
+        allows_users_to_create_topics: userTopics === true,
+        can_manage_bots: manages === true,
       }),
     deleteBot: (botId) => act("DELETE", `bots/${botId}`),
+    createManagedBot: (
+      userId,
+      { managerId, name: botName, username, link, messageId, requestId } = {},
+    ) =>
+      act("POST", `users/${userId}/bots`, {
+        ...(managerId != null ? { manager_id: managerId } : {}),
+        ...(botName !== undefined ? { name: botName } : {}),
+        ...(username !== undefined ? { username } : {}),
+        ...(link !== undefined ? { link } : {}),
+        ...(messageId != null ? { message_id: messageId } : {}),
+        ...(requestId != null ? { request_id: requestId } : {}),
+      }),
+    replaceBotToken: async (botId) =>
+      (await act("POST", `bots/${botId}/token`)).token,
     createChat: async ({
       title,
       type,
@@ -13107,12 +14445,14 @@ ${buttons}
     postAlbum: async (chatId, userId, items, { threadId } = {}) =>
       act("POST", `chats/${chatId}/albums`, {
         user_id: userId,
-        items: items.map((item) => ({
-          type: item.type,
-          base64: Buffer.from(item.bytes ?? []).toString("base64"),
-          ...(item.caption ? { caption: item.caption } : {}),
-        })),
+        items: items.map(albumItem),
         ...(threadId != null ? { message_thread_id: threadId } : {}),
+      }),
+    sendDirectAlbum: async (userId, items, { botId, threadId } = {}) =>
+      act("POST", `users/${userId}/dm/album`, {
+        items: items.map(albumItem),
+        ...(threadId != null ? { message_thread_id: threadId } : {}),
+        ...(botId != null ? { bot_id: botId } : {}),
       }),
     deleteMessage: (chatId, messageId, userId) =>
       act("POST", `chats/${chatId}/messages/${messageId}/delete`, {
@@ -13231,6 +14571,39 @@ ${buttons}
         button,
         ...(addToChatId != null ? { add_to_chat_id: addToChatId } : {}),
         ...(botId != null ? { bot_id: botId } : {}),
+      }),
+    createDirectTopic: async (userId, { name, botId } = {}) =>
+      (
+        await act("POST", `users/${userId}/topics`, {
+          ...(name !== undefined ? { name } : {}),
+          ...(botId != null ? { bot_id: botId } : {}),
+        })
+      ).message_thread_id,
+    renameDirectTopic: (userId, threadId, name, { botId } = {}) =>
+      act("POST", `users/${userId}/topics/${threadId}/edit`, {
+        name,
+        ...(botId != null ? { bot_id: botId } : {}),
+      }),
+    deleteDirectTopic: (userId, threadId, { botId } = {}) =>
+      act(
+        "POST",
+        `users/${userId}/topics/${threadId}/delete`,
+        botId != null ? { bot_id: botId } : {},
+      ),
+    getDraft: (userId, { botId, threadId } = {}) =>
+      act(
+        "GET",
+        `users/${userId}/draft`,
+        {},
+        {
+          ...(botId != null ? { bot_id: String(botId) } : {}),
+          ...(threadId != null ? { message_thread_id: String(threadId) } : {}),
+        },
+      ),
+    stopDraft: (userId, { botId, threadId } = {}) =>
+      act("POST", `users/${userId}/draft/stop`, {
+        ...(botId != null ? { bot_id: botId } : {}),
+        ...(threadId != null ? { message_thread_id: threadId } : {}),
       }),
     getMessages: (chatId) => act("GET", `chats/${chatId}/messages`),
     getMessage: (chatId, messageId) =>

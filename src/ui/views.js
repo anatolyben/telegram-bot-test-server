@@ -45,6 +45,7 @@ const PREVIEW_SERVICE = [
   "forum_topic_reopened",
   "general_forum_topic_hidden",
   "general_forum_topic_unhidden",
+  "managed_bot_created",
 ];
 
 /**
@@ -81,7 +82,7 @@ export function pageWindow(
 /**
  * The chat list's short form of a chat's latest item, or null: its seq,
  * time and author, the chat it was posted on behalf of (`sender_chat`), the
- * first 100 characters of its text or caption, what it holds (`media`: a
+ * first 100 characters of its text, caption or rich message, what it holds (`media`: a
  * content or service field, or an event's type), whether it is deleted or
  * ephemeral, and for a service message or an event the message or event
  * itself, so the list words the change as the chat does.
@@ -102,7 +103,7 @@ export function listPreview(item) {
     };
   }
   const { message } = item;
-  const text = message.text ?? message.caption;
+  const text = message.text ?? message.caption ?? item.rich_text;
   const service = PREVIEW_SERVICE.find(
     (field) => message[field] != null && message[field] !== false,
   );

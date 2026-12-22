@@ -37,6 +37,11 @@ The full reference of the local test server. The [README](../README.md) has the 
   [Telegram Login](../README.md#telegram-login) client secret.
 - `privacyMode` (default `false`): the first bot runs in privacy mode
   ([More than one bot](../README.md#more-than-one-bot)).
+- `topicsEnabled` (default `false`): the first bot runs in threaded mode: its private chats have
+  [topics](telegram-behavior.md#topics-in-private-chats). `usersCreateTopics` (default `false`):
+  users may create, rename and delete them. `setMySettings` changes both.
+- `managesBots` (default `false`): people may create bots the first bot manages
+  ([Managed bots](telegram-behavior.md#managed-bots)). `setMySettings` changes it.
 - `unimplemented` (default `"error"`): Telegram's 404 for an unsupported method, or `"ok"`: `true`
   for one that returns True ([Supported Bot API methods](#supported-bot-api-methods)).
 - `floodControl` (default `false`): hold or refuse sends over Telegram's published limits
@@ -110,7 +115,8 @@ action resolves once the update it causes has been handed to the bot
     checked as Telegram checks a user's. Types Telegram finds by itself are ignored, except
     `phone_number` and `bank_card_number`, which this server does not find. A `text_link` URL is
     kept as Telegram rewrites it, so `https://example.com` comes back as `https://example.com/`.
-  - `replyTo`: the `message_id` it replies to. `threadId`: a forum topic.
+  - `replyTo`: the `message_id` it replies to. `threadId`: a topic; by default, that of the
+    message it replies to.
   - `forwardFrom`: where a forward comes from: `{ userId }`, `{ senderName }` (a hidden user),
     `{ chatId, messageId? }` (a channel post) or `{ chatId }` of a supergroup (a post made on its
     behalf), with `authorSignature?` for a channel or supergroup.
@@ -126,9 +132,10 @@ action resolves once the update it causes has been handed to the bot
   `Can't revote in a quiz` (or in any poll without `allows_revoting`),
   `Can't retract vote in the poll`, `Can't access the chat` for someone not in it, and
   `Message is not a poll`. Resolves with the poll once the bot that sent it has its updates.
-- `postAlbum(chatId, userId, items, { threadId })`: the user posts 2 to 10 photos or videos as one
-  album (`media_group_id`); `items` are `{ type: "photo" | "video", bytes, caption? }`. Returns
-  `{ media_group_id, message_ids }`.
+- `postAlbum(chatId, userId, items, { threadId })`: the user posts 2 to 10 files as one album
+  (`media_group_id`): photos and videos, or only documents, or only audio files. `items` are
+  `{ type: "photo" | "video" | "document" | "audio", bytes, fileName?, mimeType?, caption? }`.
+  Returns `{ media_group_id, message_ids }`.
 - `editMessage(chatId, messageId, userId, { text, caption })`: the author edits their message; bots
   get `edited_message` (`edited_channel_post` in a channel). Text that shows nothing fails with
   `MESSAGE_EMPTY`. Returns `{ message_id, edit_date }`.
@@ -186,14 +193,30 @@ Each bot has its own private chat with a user. These actions take `{ botId }` to
 the first bot is the default.
 
 - `sendDirectMessage(userId, message, { botId })`: the user messages the bot privately; returns
-  the `message_id`. `message` is text, or anything `post` takes but `threadId` and `sendAs`: a
+  the `message_id`. `message` is text, or anything `post` takes but `sendAs`: a
   photo, other media with a caption, a reply to one of the bot's messages, a forward, a poll, a
   contact, a location or an earlier file. Empty text fails with `MESSAGE_EMPTY`.
+- `sendDirectAlbum(userId, items, { botId, threadId })`: the user sends the bot an album, as
+  `postAlbum` does in a chat.
 - `voteDirect(userId, messageId, optionIds, { botId })`: the user votes in a poll the bot sent to
   their private chat; works like `vote`.
 - `deleteDirectMessage(userId, messageId, { botId })`: the user deletes any message of their
   private chat with the bot, for both sides, but a dice less than a day old. The bot gets no
   update. Returns `{ message_id, deleted }`.
+- `createDirectTopic(userId, { name, botId })`: the user creates a topic, and the bot gets its
+  service message; returns its `message_thread_id`. Without a `name` it is a topic the user's app
+  opened, which the bot is to name (`is_name_implicit`). `renameDirectTopic(userId, threadId, name,
+  { botId })` renames one, and `deleteDirectTopic(userId, threadId, { botId })` deletes it with its
+  messages, of which the bot gets no update. They fail with `BOT_FORUM_CREATE_FORBIDDEN` when the
+  bot does not let users create topics
+  ([Topics in private chats](telegram-behavior.md#topics-in-private-chats)).
+- `getDraft(userId, { botId, threadId })`: the draft the bot shows in the private chat
+  (`sendMessageDraft`, `sendRichMessageDraft`), or `null` once it is gone: `{ draft_id, text?,
+  entities?, rich_message?, can_stop, keep_on_stop, stopped }`. Each topic has its own, with its
+  `message_thread_id`; without `threadId` it is the one outside every topic.
+- `stopDraft(userId, { botId, threadId })`: the user presses the draft's Stop button, and the bot
+  gets `stopped_message_generation`. Returns `{ draft_id }`; fails when no draft with `can_stop` is
+  shown ([Drafts](telegram-behavior.md#drafts)).
 - `getDirectMessages(userId, { botId })`: an array of the messages in the private chat between the
   user and the bot, newest first.
 
@@ -227,16 +250,26 @@ the first bot is the default.
 **Bots and chats**
 
 - `addBot({ token, username, firstName, loginClientSecret, supportsJoinRequestQueries,
-  privacyMode })`: another bot, with its own webhook or update queue; it is in no chat yet.
-  `privacyMode` (default `false`) runs it in privacy mode. Returns the bot's user, with its `id`.
-- `deleteBot(botId)`: a bot `addBot` added is deleted. Its token gets 401 `Unauthorized` from then
-  on, and a waiting `getUpdates` answers at once with what is pending. It leaves every chat it is
-  in, as with `leaveChat`, and is `left` there; Telegram does not document what a deleted bot's
-  chats see, so this is unverified.
-  It stays a user that earlier messages name, and a press on its buttons goes unanswered. The
-  message log, the viewer and recordings keep its messages, calls and private chats, and the
-  viewer tags it as a deleted bot; `getBotUpdates` no longer takes its id. The first bot can't be
-  deleted. Returns `{ deleted: true }`.
+  privacyMode, topicsEnabled, usersCreateTopics, managesBots })`: another bot, with its own webhook
+  or update queue; it is in no chat yet. `privacyMode` (default `false`) runs it in privacy mode,
+  and `topicsEnabled`, `usersCreateTopics` and `managesBots` (default `false`) are as the first
+  bot's options. Returns the bot's user, with its `id`.
+- `createManagedBot(userId, { managerId, name, username, link, messageId, requestId })`: the user
+  creates a bot that another bot manages (`managerId`, by default the first), which gets
+  `managed_bot`. A `link` is the manager's `t.me/newbot` link, and `messageId` its message with a
+  `request_managed_bot` button in their private chat (`requestId` names one of several); `name` and
+  `username` then default to what they suggest. Returns the bot's user with its `token`
+  ([Managed bots](telegram-behavior.md#managed-bots)).
+- `replaceBotToken(botId)`: the bot's owner replaces its token in BotFather; returns the new one.
+  The old token gets 401 from then on, its webhook is gone, and a managed bot's manager gets
+  `managed_bot`. The first bot's token can't be replaced.
+- `deleteBot(botId)`: a bot `addBot` or `createManagedBot` added is deleted. Its token gets 401
+  `Unauthorized` from then on, and a waiting `getUpdates` answers at once with what is pending. It
+  leaves every chat it is in, as with `leaveChat`, and is `left` there; Telegram does not document
+  what a deleted bot's chats see, so this is unverified. It stays a user that earlier messages name,
+  and a press on its buttons goes unanswered. The message log, the viewer and recordings keep its
+  messages, calls and private chats, and the viewer tags it as a deleted bot; `getBotUpdates` no
+  longer takes its id. The first bot can't be deleted. Returns `{ deleted: true }`.
 - `createChat({ ownerId, title, type, ownerName, isForum, ownerAnonymous })`: a new supergroup,
   forum (`isForum`), basic group (`type: "group"`) or channel (`type: "channel"`) with no bot in
   it; returns its id. With `ownerAnonymous` (default `false`), a supergroup's owner stays
@@ -349,9 +382,9 @@ same):
   exists, deleted, message, author }`, where `author` is the author's user id, and finds ephemeral
   messages by author and text too. To tell apart the same ephemeral text sent to two members, read
   each one with `getEphemeralMessage`. It can instead, with or without an author, match `contains`
-  (a part of the text or caption), `matches` (a `RegExp`, or `{ source, flags }` over HTTP; the `g`
-  and `y` flags are dropped), `buttonText` and `buttonData` (an inline button's exact text and
-  `callback_data`, the same button when both are given). Every field given must hold. With these, it
+  (a part of the text, caption or rich message), `matches` (a `RegExp`, or `{ source, flags }` over
+  HTTP; the `g` and `y` flags are dropped), `buttonText` and `buttonData` (an inline button's exact
+  text and `callback_data`, the same button when both are given). Every field given must hold. With these, it
   resolves with the oldest match, ephemeral messages included, and `since` (a
   [message log](../README.md#message-log-and-delivered-updates) cursor) skips messages stored up to
   it. With a user id as `chatId`, it reads the user's private chat with the bot `botId` names (by
@@ -426,8 +459,8 @@ API routes do; only the viewer (`/_fake/ui`) answers this computer alone. Keep t
 - `POST chats/:id/messages/:messageId/vote`: the user `{ user_id, option_ids }` votes in a poll
   (`option_ids: []` takes the vote back); returns the poll.
 - `POST chats/:id/albums`: the user posts an album
-  `{ user_id, items: [{ type: "photo" | "video", base64, caption? }] }`; returns
-  `{ media_group_id, message_ids }`.
+  `{ user_id, items: [{ type: "photo" | "video" | "document" | "audio", base64, file_name?,
+mime_type?, caption? }] }`; returns `{ media_group_id, message_ids }`.
 - `POST chats/:id/messages/:messageId/edit`: the author `{ user_id }` edits the `text` or
   `caption`.
 - `POST chats/:id/messages/:messageId/delete`: the user `{ user_id }` deletes the message, as
@@ -485,13 +518,25 @@ Each route takes `bot_id`, the bot whose private chat with the user it acts in: 
 the query of a `GET`. The first bot is the default.
 
 - `POST users/:id/dm`: the user sends the bot a direct message, with the same body as
-  `POST chats/:id/messages` without `user_id`, `message_thread_id` and `send_as`: `{ text }`,
+  `POST chats/:id/messages` without `user_id` and `send_as`: `{ text }`,
   `{ photo_base64, caption? }`, `{ media, caption? }`, `reply_to`, `forward_from`, `poll`,
-  `contact`, `location`, `file_id`, `entities` or `caption_entities`, and `bot_id?`.
+  `contact`, `location`, `file_id`, `entities` or `caption_entities`, `message_thread_id?` and
+  `bot_id?`.
+- `POST users/:id/dm/album`: the user sends the bot an album, with the same body as
+  `POST chats/:id/albums`, without `user_id` and with an optional `bot_id`.
 - `POST users/:id/dm/:messageId/vote`: the user `{ option_ids, bot_id? }` votes in a poll the bot
   sent privately.
 - `POST users/:id/dm/:messageId/delete`: the user `{ bot_id? }` deletes a message of the private
   chat, as `deleteDirectMessage` does.
+- `POST users/:id/topics`: the user creates a topic `{ name?, bot_id? }`; returns
+  `{ message_thread_id, name }`.
+- `POST users/:id/topics/:threadId/edit` and `.../delete`: the user renames `{ name, bot_id? }` or
+  deletes `{ bot_id? }` a topic.
+- `GET users/:id/topics?bot_id=`: the private chat's topics.
+- `GET users/:id/draft?bot_id=&message_thread_id=`: the draft the bot shows, or `null`, as
+  `getDraft` returns it.
+- `POST users/:id/draft/stop`: the user `{ bot_id?, message_thread_id? }` presses its Stop button,
+  as `stopDraft` does.
 - `GET users/:id/dm?bot_id=`: an array of the private chat's messages, newest first.
 - `GET users/:id/dm?since=&include_deleted=&epoch=&bot_id=`: with any of the first three, the
   user's private chat with `bot_id` as a message log, like `GET chats/:id/messages?since=`, each
@@ -504,8 +549,13 @@ the query of a `GET`. The first bot is the default.
 - `GET webhook`: the first bot's registered webhook.
 - `POST bots`: add a bot
   `{ token, username, first_name?, login_client_secret?, supports_join_request_queries?,
-  privacy_mode? }`; it is in no chat yet.
-- `GET bots`: every bot, with its webhook URL and `login_client_secret`.
+  privacy_mode?, has_topics_enabled?, allows_users_to_create_topics?, can_manage_bots? }`; it is in
+  no chat yet.
+- `GET bots`: every bot, with its webhook URL and `login_client_secret`, and a managed bot's
+  `owner_id` and `manager_id`.
+- `POST users/:id/bots`: the user creates a managed bot
+  `{ manager_id?, name?, username?, link?, message_id?, request_id? }`, as `createManagedBot` does.
+- `POST bots/:id/token`: the bot's owner replaces its token; returns `{ token }`.
 - `DELETE bots/:id`: delete a bot added with `POST bots`, as `deleteBot` does; returns
   `{ deleted: true }`.
 - `POST chats`: create
@@ -611,7 +661,12 @@ restore while the server is busy answers 409, and an unknown handle 404.
 These read or change the server's state:
 
 - **Updates and the bot:** `getMe`, `getUpdates`, `setWebhook`, `deleteWebhook`, `getWebhookInfo`,
-  `setMyCommands`, `deleteMyCommands`, `getMyCommands`.
+  `setMyCommands`, `deleteMyCommands`, `getMyCommands`, `setMySettings`, `setMyName`, `getMyName`,
+  `setMyDescription`, `getMyDescription`, `setMyShortDescription`, `getMyShortDescription`,
+  `setChatMenuButton`, `getChatMenuButton`, `setMyDefaultAdministratorRights`,
+  `getMyDefaultAdministratorRights`.
+- **Managed bots:** `getManagedBotToken`, `replaceManagedBotToken`, `getManagedBotAccessSettings`,
+  `setManagedBotAccessSettings`.
 - **Chats and members:** `getChat`, `getChatMember`, `getChatAdministrators`, `getChatMemberCount`,
   `getUserProfilePhotos`, `leaveChat`, `restrictChatMember`, `banChatMember`, `unbanChatMember`,
   `promoteChatMember`, `setChatAdministratorCustomTitle`, `setChatPermissions`, `setChatTitle`,
@@ -620,7 +675,8 @@ These read or change the server's state:
 - **Join requests and invite links:** `approveChatJoinRequest`, `declineChatJoinRequest`,
   `answerChatJoinRequestQuery`, `createChatInviteLink`, `exportChatInviteLink`,
   `editChatInviteLink`, `revokeChatInviteLink`.
-- **Sending:** `sendMessage`, `sendPhoto`, `sendDocument`, `sendVideo`, `sendAnimation`,
+- **Sending:** `sendMessage`, `sendRichMessage`, `sendMessageDraft`, `sendRichMessageDraft`,
+  `sendPhoto`, `sendDocument`, `sendVideo`, `sendAnimation`,
   `sendSticker`, `sendVoice`, `sendAudio`, `sendVideoNote`, `sendMediaGroup`, `sendLocation`,
   `sendVenue`, `sendContact`, `sendDice`, `sendPoll`, `stopPoll`, `sendChatAction`,
   `forwardMessage`, `copyMessage`, `getFile`.
@@ -630,26 +686,24 @@ These read or change the server's state:
   `editEphemeralMessageMedia`, `editEphemeralMessageReplyMarkup`, `deleteEphemeralMessage`.
 - **Pins, reactions and buttons:** `pinChatMessage`, `unpinChatMessage`, `unpinAllChatMessages`,
   `setMessageReaction`, `deleteMessageReaction`, `answerCallbackQuery`.
-- **Forum topics:** `editForumTopic`, `closeForumTopic`, `reopenForumTopic`, `deleteForumTopic`,
-  `unpinAllForumTopicMessages`, `editGeneralForumTopic`, `closeGeneralForumTopic`,
-  `reopenGeneralForumTopic`, `hideGeneralForumTopic`, `unhideGeneralForumTopic`,
-  `unpinAllGeneralForumTopicMessages`.
-- **Business:** `getBusinessConnection`, and `sendMessage`, `editMessageText` and
+- **Topics:** `createForumTopic`, `editForumTopic`, `closeForumTopic`, `reopenForumTopic`,
+  `deleteForumTopic`, `unpinAllForumTopicMessages`, `editGeneralForumTopic`,
+  `closeGeneralForumTopic`, `reopenGeneralForumTopic`, `hideGeneralForumTopic`,
+  `unhideGeneralForumTopic`, `unpinAllGeneralForumTopicMessages`.
+- **Business:** `getBusinessConnection`, and `sendMessage`, `sendRichMessage`, `editMessageText` and
   `editMessageReplyMarkup` with `business_connection_id`.
 
-These are not modeled: `setMyDescription`, `setMyShortDescription`, `setChatMenuButton`,
-`setMyDefaultAdministratorRights`.
-
-They, any other method not listed, `editMessageCaption` and `editMessageMedia` with
-`business_connection_id`, `editForumTopic` with a custom emoji icon, and the forum topic calls no
-source gives Telegram's answer to ([Forum topics][behavior-topics]) get Telegram's answer to a
-method it does not know: 404 `Not Found: method not found`, so a test cannot pass against behavior
-the server does not have.
-`getCalls()` (`GET /_fake/calls`) lists the unsupported methods called (the business edits as, for
-example, `editMessageCaption with business_connection_id`), and `log` reports each once. With
-`unimplemented: "ok"`, an unsupported method that Telegram documents as returning `True` answers
-`true` instead; any other still gets the 404. Methods are added when a real bot needs them; the
-goal is not full coverage of the Bot API.
+Any other method, `editMessageCaption` and `editMessageMedia` with `business_connection_id`,
+`createForumTopic` and `editForumTopic` with a custom emoji icon, `setMySettings` with a setting not
+modeled ([The bot's settings](telegram-behavior.md#the-bots-settings)), and the topic, rich message,
+bot text and managed bot calls no source gives Telegram's answer to ([Forum
+topics][behavior-topics], [Rich messages](telegram-behavior.md#rich-messages)) get Telegram's answer
+to a method it does not know: 404 `Not Found: method not found`, so a test cannot pass against
+behavior the server does not have. `getCalls()` (`GET /_fake/calls`) lists the unsupported methods
+called (the business edits as, for example, `editMessageCaption with business_connection_id`), and
+`log` reports each once. With `unimplemented: "ok"`, an unsupported method that Telegram documents
+as returning `True` answers `true` instead; any other still gets the 404. Methods are added when a
+real bot needs them; the goal is not full coverage of the Bot API.
 
 Method names are case-insensitive. Parameters come as a query string, JSON, or URL-encoded or
 multipart form data, read as Telegram's server reads them: a body of any other type is ignored, a

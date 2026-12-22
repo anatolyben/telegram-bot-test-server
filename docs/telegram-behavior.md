@@ -27,7 +27,9 @@ byte identical.
   [people changing the chat](#people-changing-the-chat),
   [adding the bot through a link](#adding-the-bot-through-a-link),
   [service messages about the bot itself](#service-messages-about-the-bot-itself),
-  [forum topics](#forum-topics), [business connections](#business-connections),
+  [forum topics](#forum-topics), [topics in private chats](#topics-in-private-chats),
+  [the bot's settings](#the-bots-settings), [managed bots](#managed-bots),
+  [business connections](#business-connections),
   [command menus](#command-menus)
 - [Messages](#messages): [what members send](#what-members-send),
   [posts on behalf of a chat](#posts-on-behalf-of-a-chat), [entities](#entities),
@@ -42,6 +44,9 @@ byte identical.
   [dates and explicit entities](#dates-and-explicit-entities),
   [replies and quotes](#replies-and-quotes), [link previews](#link-previews),
   [uploaded documents](#uploaded-documents)
+- [Rich messages](#rich-messages): [Markdown and HTML](#markdown-and-html),
+  [rich media](#rich-media), [rich message limits](#rich-message-limits),
+  [editing and replying](#editing-and-replying), [drafts](#drafts)
 - [Requests and updates](#requests-and-updates): [parameters](#parameters),
   [update delivery](#update-delivery), [redelivery](#redelivery)
 
@@ -370,6 +375,17 @@ message while that is not deleted. The Bot API server adds that reply itself (Cl
 `get_implicit_reply_to_message_id`). This covers a bot's send to a topic without an explicit reply
 too ([Replies and quotes](#replies-and-quotes)).
 
+A message that answers another and names no topic goes to the topic of the message it answers: as
+[forums][forum-docs] say, a topic named beside the answered message only stands in for one that is
+deleted meanwhile.
+
+`createForumTopic` needs `can_manage_topics` (`not enough rights to create a topic`). A bot without
+it, in a forum whose permissions let every member create topics, is reported as unimplemented: TDLib
+passes the call on, while the Bot API docs ask for an administrator. The bot gets the
+`forum_topic_created` message of its own topic too. An icon color above `0xFFFFFF` fails with
+`invalid icon color specified`, and any other that is not one of the six the docs list is reported
+as unimplemented. Unverified: the color of a topic made without one, here `0x6FB9F0`.
+
 Bots close, reopen, rename and delete topics, and close, reopen, rename, hide and unhide the General
 topic, as the Bot API server passes these methods to TDLib's `ForumTopicManager`. A chat that is no
 forum fails with `the chat is not a forum`, and a `message_thread_id` of 0 or less with
@@ -408,8 +424,97 @@ reported as unimplemented.
 `unpinAllForumTopicMessages` and `unpinAllGeneralForumTopicMessages` unpin a topic's messages with
 the pinning right; a chat with no topics fails with `chat doesn't have topics`.
 
-Not modeled: a custom emoji topic icon. `editForumTopic` with one gets the answer to a method this
-server lacks.
+Not modeled: a custom emoji topic icon. `createForumTopic` and `editForumTopic` with one get the
+answer to a method this server lacks.
+
+### Topics in private chats
+
+A bot in threaded mode has topics in its private chats ([bot forums][forum-docs]). BotFather or
+`setMySettings` turns the mode on (`has_topics_enabled`), as the `topicsEnabled` option does. Each
+user's private chat with each bot has its own topics. Their messages carry `message_thread_id` and
+`is_topic_message`, but the chat has no `is_forum`, and they do not reply to the topic's creation
+message, which the Bot API server adds only in supergroups (Client.cpp
+`get_implicit_reply_to_message_id`). Messages in no topic are always possible, for the bot and, as
+"the API always allows users to send topic-less messages", for the user.
+
+The bot creates, renames and deletes topics, needing no right; the errors are those of
+[forum topics](#forum-topics), and a send to a `message_thread_id` that is no topic, or any while
+the mode is off, fails with `message thread not found`. Topics of private chats can't be closed, nor
+the General one hidden (`the chat is not a supergroup forum`, TDLib `ForumTopicManager::is_forum`).
+No source gives Telegram's answer to `editGeneralForumTopic` and `unpinAllGeneralForumTopicMessages`
+in a private chat, which are reported as unimplemented.
+
+With `allows_users_to_create_topics` (`usersCreateTopics`) users create, rename and delete topics
+too; else they get `BOT_FORUM_CREATE_FORBIDDEN`. When a user writes outside every topic, their app
+first creates one, whose name "likely needs to be changed by the bot": `createDirectTopic` without a
+`name` is that, and the bot gets `is_name_implicit`. Unverified: such a topic's name until then,
+here "New Chat" as Telegram Desktop calls it. Deleting a topic deletes its messages, and the bot
+gets no update.
+
+Unverified: what becomes of a chat's topics when the mode is turned off; here they are back when it
+is on again. The first message a new account sends or gets has the id 1, which is the General
+topic's; so that it is no topic's, a topic made first of all takes the id 2 here.
+
+### The bot's settings
+
+`setMySettings` changes `has_topics_enabled`, `allows_users_to_create_topics`, `has_topic_sidebar`,
+`can_read_all_group_messages` ([privacy mode](#privacy-mode)), `supports_join_request_queries`,
+`can_join_groups` and `can_manage_bots` ([managed bots](#managed-bots)), and `getMe` shows each.
+With `can_join_groups` false nobody can add the bot to a group
+([`BOT_GROUPS_BLOCKED`](https://core.telegram.org/method/channels.inviteToChannel)); it stays in
+those it is in. `inline_feedback_share_denominator` must be 0, 1, 10, 100 or 1000 (`invalid share
+denominator specified`), and `callback_query_mode` one of the documented ones (`unsupported callback
+query mode specified`). This server does not model the other settings, so one passes when it asks
+for what the server does anyway, such as `supports_guest_queries` false. Else the call changes
+nothing and is reported as unimplemented.
+
+`setMyName`, `setMyDescription` and `setMyShortDescription` keep a text for each `language_code`
+(two lower-case letters, else `invalid language code specified`) and one for every other language,
+and an empty text removes it. Unverified: `getMyDescription` and the others for a language without
+its own text answer the one for every other language here. No source gives Telegram's answer to a
+text over the documented length (64, 512 and 120 characters), or to an empty name for every
+language, so both are reported as unimplemented.
+
+`setChatMenuButton` without `chat_id` sets the button for every user, `commands` at first; there the
+type `default` [has no effect][menu-docs]. With one it sets that user's own, which `default` takes
+away, and `getChatMenuButton` answers `default` for a user without one. A `web_app` button needs a
+text and an HTTPS URL (TDLib `set_menu_button`). `setMyDefaultAdministratorRights` keeps rights for
+groups and for channels, drops those such a chat does not have, and adds `can_manage_chat` to any
+other; none clears them (TDLib `AdministratorRights`). They are only what an app suggests, so
+`addBotViaLink` does not use them. Not modeled: the bot's profile photo.
+
+### Managed bots
+
+A person can create a bot that another bot, its manager, may control too ([managed
+bots][managed-docs]). The manager needs `can_manage_bots`, set in BotFather (`managesBots`) or by
+`setMySettings`. `createManagedBot` does what the person's app does, from the manager's
+[`t.me/newbot/<manager>/<username>?name=<name>` link][newbot-links], from a `request_managed_bot`
+button, or with a name and username alone; the person may change what the link or button suggests,
+and the app appends `bot` to a suggested username without it. It fails with the errors of
+[`bots.createBot`](https://core.telegram.org/method/bots.createBot): `MANAGER_PERMISSION_MISSING`,
+`NAME_INVALID` (1 to 64 characters), `USERNAME_INVALID`, `USERNAME_SUFFIX_MISSING` and
+`USERNAME_OCCUPIED`. Unverified: which comes first when several apply. Not modeled: how many bots a
+person may own, and the other username endings Telegram Premium allows.
+
+The manager gets `managed_bot` with the person and the bot, and, for a button, then a message with
+`managed_bot_created` from the person. Such a button is for private chats only (`managed bots can be
+requested in private chats only`); no source gives Telegram's answer to one from a bot without
+`can_manage_bots`, which is reported as unimplemented. The new bot has privacy mode on, as [every
+new bot](https://core.telegram.org/bots/features#privacy-mode), and as any other it can't write to
+its owner before they write to it.
+
+`getManagedBotToken` gives the manager the bot's token, and `replaceManagedBotToken` a new one. The
+old token gets 401 at once and its webhook is gone, while updates the bot has not confirmed wait for
+the new token: the Bot API server keeps webhooks by token and updates by bot (Client.cpp
+`on_closed`). `replaceBotToken` is the owner doing the same in BotFather. Either way the manager
+gets `managed_bot`, as "the token ... of a managed bot was changed"; unverified when the manager
+itself replaced it. A bot that is not the manager gets `BOT_INVALID`, unverified, or `user not
+found` for a bot it has never seen.
+
+With `setManagedBotAccessSettings` only the owner and up to 10 `added_user_ids` reach the bot:
+anyone else's private messages, presses and topics are refused here. Unverified: what Telegram's app
+says, what the settings do in groups, and whether the bot may still write to the others; here it
+may. Not modeled: giving the bot to another owner.
 
 ### Business connections
 
@@ -462,7 +567,9 @@ here.
 
 Besides text and photos, members post videos, animations (which carry a `document` too), stickers,
 voice notes, audio, video notes and documents, each needing its own permission (`can_send_videos`,
-`can_send_voice_notes`, ...), plus albums sharing a `media_group_id` and forwards with
+`can_send_voice_notes`, ...), plus albums sharing a `media_group_id` (photos and videos, or only
+documents, or only audio files, as [`sendMediaGroup`](https://core.telegram.org/bots/api#sendmediagroup)
+groups them), each file a message and an update of its own, and forwards with
 `forward_origin` (a user, a hidden user, a channel post, or a post made on behalf of a supergroup,
 with `type: "chat"` and an optional `author_signature`). Only a supergroup or a channel posts on its
 own behalf, so TDLib refuses a forward header from any other chat. An edit by the author reaches
@@ -586,7 +693,8 @@ inline keyboard, after which its buttons can no longer be pressed. As in TDLib's
 forward, and a message sent with a reply keyboard, `remove_keyboard` or `force_reply`, can't be
 edited either, nor can its poll be stopped. Editing a message the bot can't edit fails with
 `message can't be edited`, or `message media can't be edited` from `editMessageMedia`.
-`editMessageText` needs a text message (`there is no text in the message to edit`), and
+`editMessageText` needs a text or [rich](#editing-and-replying) message
+(`there is no text in the message to edit`), and
 `editMessageCaption` a photo, video, animation, audio, document or voice message
 (`there is no caption in the message to edit`); `editMessageMedia` replaces a photo, live photo,
 video, animation, audio, document or text. A sticker, video note, location, contact or dice only has
@@ -948,6 +1056,88 @@ the defaults, kept as Telegram keeps them: `is_disabled` only when the text has 
 Uploaded documents preserve their original filename and MIME type when reused by `file_id`
 ([Document](https://core.telegram.org/bots/api#document)).
 
+## Rich messages
+
+`sendRichMessage` and `rich_message` in `editMessageText` and `editEphemeralMessageText` take an
+[InputRichMessage](https://core.telegram.org/bots/api#inputrichmessage): `blocks`, or else
+`markdown`, or else `html`. The message carries `rich_message` with the blocks Telegram makes of it,
+and no `text`. The fields are read with the request, as `Client.cpp` `get_input_rich_message` reads
+them; what TDLib and Telegram's server check comes after the chat. A rich message's own buttons, in
+its rows and in its text, are pressed, opened and waited for like an inline keyboard's, and come
+before the keyboard's when a URL button is named by its index. A `contains` or `matches` wait reads
+its characters, each piece of a block on a line of its own.
+
+Some cases have an answer no source gives. They get the 404 of a method Telegram does not know, and
+`getCalls().unimplemented` names them: a `thinking` block outside a draft, a `tg-button` of an
+unknown type, a `tg://photo?id=` link whose id is not in `media`, a file that is no kind of block,
+a `quote` of a rich message, and a rich edit of an ephemeral media message.
+
+### Markdown and HTML
+
+Both are parsed as [Rich Markdown](https://core.telegram.org/bots/api#rich-markdown-style) and
+[Rich HTML](https://core.telegram.org/bots/api#rich-html-style) describe. Where the description
+leaves room, Markdown follows what Telegram answered to 197 messages that
+[LibreFang](https://github.com/librefang/librefang) recorded against the real Bot API; the tests
+check every one. They show, for example, that `||`, `==` and `~~` pair from left to right on the
+source, whatever is between, that adjacent spans of one style become one, and that styles nest in a
+fixed order however they were written. Links, mentions, hashtags and the like are found in the text
+unless `skip_entity_detection` is set.
+
+Unverified: where a footnote's definition stands and how it looks (here a paragraph with a
+`reference`), and Markdown that neither the description nor the recordings cover, which is read as
+CommonMark reads it.
+
+### Rich media
+
+A block's media is an upload, a `file_id` or a URL, and so is each entry of `media`. Markdown and
+HTML name one with a URL or a `tg://photo?id=`, `tg://video?id=`, `tg://audio?id=` or
+`tg://document?id=` link. This server fetches nothing: a URL becomes a one-byte file. Unverified:
+the kind of such a file, which Telegram takes from the type its fetch finds and this server from the
+URL's extension, or else from the tag. Telegram's refusal of a URL it cannot fetch
+(`RICH_MESSAGE_PHOTO_NO_MEDIA_FOUND`) can be made with `failNext`.
+
+A restricted bot needs `can_send_messages` and the right to send each kind of media in the message,
+or gets `not enough rights to send the rich message to the chat` (TDLib `RichMessage::can_send`).
+
+### Rich message limits
+
+[Telegram's limits](https://core.telegram.org/bots/api#rich-message-limits) are 32,768 characters,
+500 blocks, 16 levels of nesting, 50 media and 20 table columns. Past them a message fails with
+`RICH_MESSAGE_TEXT_TOO_LONG`, `RICH_MESSAGE_BLOCKS_TOO_MANY`, `RICH_MESSAGE_DEPTH_INVALID`,
+`RICH_MESSAGE_MEDIA_TOO_MANY` and `RICH_MESSAGE_TABLE_COLS_TOO_MANY`; one that shows nothing fails
+with `RICH_MESSAGE_EMPTY`. A list counts one block for each item. About 4,387 styles and links in
+one paragraph are too many (`RICH_MESSAGE_TOO_LARGE`). Telegram does not document these errors:
+they and the last number are what others report from the real Bot API. Unverified: which error comes
+first when a message breaks several limits, and that each table row counts as a block.
+
+### Editing and replying
+
+An edit replaces the whole message: a text message becomes a rich one and back, and nothing of the
+old content stays. An edit that changes nothing fails with `message is not modified`. A forward and
+a copy keep the rich message. A reply carries it in `reply_to_message`; a reply from another chat
+shows it only in the quote (TDLib `RepliedMessageInfo`), which this server leaves out and reports.
+
+### Drafts
+
+`sendMessageDraft` and `sendRichMessageDraft` show the user a message the bot is still writing. It
+is no message: it takes no `message_id` and reaches no message log. It stays for 30 seconds from its
+last change on the server's clock, or until the bot sends a message to the chat; a service message,
+such as a topic's new name, leaves it. Each
+[topic](#topics-in-private-chats) has a draft of its own, which only a message in that topic
+replaces ([live drafts](https://core.telegram.org/bots/ai)). A draft in a topic that does not exist
+is reported as unimplemented, as Telegram alone checks it. `getDraft` reads the draft. An empty text
+shows "Thinking…", and only a draft may have a `thinking` block. A draft takes files Telegram
+already has (`new files can't be uploaded using the method`). Outside a private chat it fails with
+[`TEXTDRAFT_PEER_INVALID`](https://core.telegram.org/method/messages.setTyping).
+
+With `can_stop` the user has a Stop button, which `stopDraft` presses. The bot gets
+[`stopped_message_generation`](https://core.telegram.org/bots/api#messagegenerationstopped), with
+the draft's `message_thread_id` if it was in a topic, and the draft goes, or stays for the rest of
+its time with `keep_on_stop`. Unverified: what Telegram does with later changes to a stopped draft;
+here the bot is answered `true` and the user sees none of them until the bot or the user sends the
+next message there, after which the same `draft_id` shows again. The answer to a `draft_id` of 0,
+which must not be 0, is not documented, so it gets the 404 above.
+
 ## Requests and updates
 
 ### Parameters
@@ -972,7 +1162,8 @@ Each bot has its own update queue, as on Telegram, where
 [Telegram's Bot API server](https://github.com/tdlib/telegram-bot-api) settles what the docs leave
 out. Its updates are numbered in sequence, so two bots can get the same `update_id`. An update stays
 pending until the bot confirms it: with a `getUpdates` offset, or by answering it from its webhook
-with a 2XX status. A pending update expires a day after it happened, and a button press after 150
+with a 2XX status. A pending update expires a day after it happened, and a button press or a
+stopped draft after 150
 seconds.
 
 - **Webhook requests** carry only the headers Telegram sends: `Host`, `Authorization` when the URL
@@ -1065,6 +1256,9 @@ update again this way, so such a press to a bot without a webhook is refused bef
 
 [privacy-mode]: https://core.telegram.org/bots/features#privacy-mode
 [bots-faq]: https://core.telegram.org/bots/faq#what-messages-will-my-bot-get
+[managed-docs]: https://core.telegram.org/api/bots/managed-bots
+[menu-docs]: https://core.telegram.org/api/bots/menu
+[newbot-links]: https://core.telegram.org/api/links#managed-bot-creation-request-links
 [forum-docs]: https://core.telegram.org/api/forum
 [bot-api-chat-member-administrator]: https://core.telegram.org/bots/api#chatmemberadministrator
 [ephemeral-docs]: https://core.telegram.org/bots/api#ephemeral-messages-and-commands

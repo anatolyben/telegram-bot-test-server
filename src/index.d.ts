@@ -47,6 +47,21 @@ export interface TelegramBotTestServerOptions {
    */
   privacyMode?: boolean;
   /**
+   * The first bot runs in threaded mode: its private chats have topics. The
+   * bot can change it with setMySettings. Default false.
+   */
+  topicsEnabled?: boolean;
+  /**
+   * Users may create, rename and delete topics in their private chats with
+   * the first bot. Default false.
+   */
+  usersCreateTopics?: boolean;
+  /**
+   * People may create bots the first bot manages (createManagedBot). The bot
+   * can change it with setMySettings. Default false.
+   */
+  managesBots?: boolean;
+  /**
    * The first bot's Telegram Login client secret (its client id is the bot
    * id). Default: a random secret, readable from GET /_fake/bot.
    */
@@ -102,6 +117,26 @@ export type MessageEntity = {
 
 /** A Bot API Poll: id, question, options with voter_count, total_voter_count, ... */
 export type Poll = { id: string; [field: string]: unknown };
+
+/** What a bot is still writing to a user (sendMessageDraft, sendRichMessageDraft). */
+export interface MessageDraft {
+  draft_id: number;
+  /** The topic it is shown in; absent outside every topic. */
+  message_thread_id?: number;
+  /** A text draft's text; "" shows "Thinking…". */
+  text?: string;
+  entities?: MessageEntity[];
+  /** A rich draft, in the Bot API's RichMessage shape. */
+  rich_message?: {
+    blocks: { type: string; [field: string]: unknown }[];
+    is_rtl?: true;
+  };
+  /** Whether the user has a Stop button. */
+  can_stop: boolean;
+  keep_on_stop: boolean;
+  /** The user stopped it, and the bot asked to keep it on the screen. */
+  stopped: boolean;
+}
 
 /** A chat member in the Bot API's ChatMember shape. */
 export type ChatMember = {
@@ -205,7 +240,10 @@ export interface PostedMessage {
   caption?: string;
   /** message_id this message replies to. */
   replyTo?: number;
-  /** Forum topic to post in; the message then replies to the topic's creation. */
+  /**
+   * Topic to post in. In a forum supergroup the message then replies to the
+   * topic's creation. Default: the topic of the message it replies to.
+   */
   threadId?: number;
   /** Anything besides a photo; a caption goes with every kind but stickers and video notes. */
   media?: {
@@ -290,6 +328,15 @@ export interface PostedMessage {
     correct_option_ids?: number[];
     explanation?: string;
   };
+}
+
+/** One file of an album a user posts. */
+export interface AlbumItem {
+  type: "photo" | "video" | "document" | "audio";
+  bytes: Uint8Array;
+  fileName?: string;
+  mimeType?: string;
+  caption?: string;
 }
 
 export interface NewChat {
@@ -426,9 +473,9 @@ export type FakeWaitCondition =
       deleted?: boolean;
       /** Only messages stored after this cursor (MessageLog.cursor). */
       since?: number;
-      /** The text or caption includes this. */
+      /** The text, caption or rich message (its pieces joined by line breaks) includes this. */
       contains?: string;
-      /** The text or caption matches this; the g and y flags are dropped. */
+      /** The text, caption or rich message matches this; the g and y flags are dropped. */
       matches?: PatternSource;
       /** An inline button with exactly this text. */
       buttonText?: string;
@@ -848,9 +895,49 @@ export interface TelegramBotTestServer {
     loginClientSecret?: string;
     /** It runs in privacy mode, as the privacyMode option. Default false. */
     privacyMode?: boolean;
+    /** Its private chats have topics, as the topicsEnabled option. Default false. */
+    topicsEnabled?: boolean;
+    /** Users may create them, as the usersCreateTopics option. Default false. */
+    usersCreateTopics?: boolean;
+    /** People may create bots it manages, as the managesBots option. Default false. */
+    managesBots?: boolean;
   }): Promise<{ id: number; is_bot: true; username: string }>;
   /**
-   * Delete a bot added with addBot: it leaves every chat it is in, and its
+   * The user creates a bot that another bot manages, which gets managed_bot,
+   * and for a button then managed_bot_created. Fails with Telegram's errors,
+   * such as MANAGER_PERMISSION_MISSING or USERNAME_OCCUPIED.
+   */
+  createManagedBot(
+    userId: number,
+    bot: {
+      /** The bot that manages it; default the first, or the link's. */
+      managerId?: number;
+      /** 1-64 characters; default what the link or button suggests. */
+      name?: string;
+      /** It must end in "bot"; default what the link or button suggests. */
+      username?: string;
+      /** The manager's https://t.me/newbot/<manager>/<username>?name=<name>. */
+      link?: string;
+      /** The manager's message with a request_managed_bot button. */
+      messageId?: number;
+      /** The button's request_id, when the message has several. */
+      requestId?: number;
+    },
+  ): Promise<{
+    id: number;
+    is_bot: true;
+    first_name: string;
+    username: string;
+    token: string;
+  }>;
+  /**
+   * The bot's owner replaces its token in BotFather; returns the new one. The
+   * old one gets 401 and its webhook is gone, and a managed bot's manager gets
+   * managed_bot. The first bot's token can't be replaced.
+   */
+  replaceBotToken(botId: number): Promise<string>;
+  /**
+   * Delete a bot added with addBot or createManagedBot: it leaves every chat it is in, and its
    * token gets 401 Unauthorized from then on. The first bot can't be deleted.
    */
   deleteBot(botId: number): Promise<{ deleted: true }>;
@@ -937,6 +1024,28 @@ export interface TelegramBotTestServer {
     name: string,
     options?: { by?: number },
   ): Promise<{ message_thread_id: number; name: string }>;
+  /**
+   * The user creates a topic in their private chat with a bot in threaded
+   * mode; returns its message_thread_id. Without a name it is one their app
+   * opened for them, which the bot gets with is_name_implicit. Fails with
+   * BOT_FORUM_CREATE_FORBIDDEN when the bot does not let users create topics.
+   */
+  createDirectTopic(
+    userId: number,
+    options?: DirectChatOptions & { name?: string },
+  ): Promise<number>;
+  renameDirectTopic(
+    userId: number,
+    threadId: number,
+    name: string,
+    options?: DirectChatOptions,
+  ): Promise<{ message_thread_id: number; name: string }>;
+  /** The user deletes a topic with all its messages; the bot gets no update. */
+  deleteDirectTopic(
+    userId: number,
+    threadId: number,
+    options?: DirectChatOptions,
+  ): Promise<{ message_thread_id: number; deleted: true }>;
   failNext(rule: FailureRule): Promise<unknown>;
   clearFailures(): Promise<{ ok: true }>;
   /** Create a user; returns their id. */
@@ -1089,15 +1198,14 @@ export interface TelegramBotTestServer {
     userId: number,
     message: string | PostedMessage,
   ): Promise<number>;
-  /** The user posts 2 to 10 photos or videos as one album. */
+  /**
+   * The user posts 2 to 10 files as one album: photos and videos, or only
+   * documents, or only audio files, as Telegram groups them.
+   */
   postAlbum(
     chatId: number,
     userId: number,
-    items: Array<{
-      type: "photo" | "video";
-      bytes: Uint8Array;
-      caption?: string;
-    }>,
+    items: AlbumItem[],
     options?: { threadId?: number },
   ): Promise<{ media_group_id: string; message_ids: number[] }>;
   /**
@@ -1189,15 +1297,21 @@ export interface TelegramBotTestServer {
   ): Promise<number>;
   /**
    * The user sends the bot a direct message: text, or anything post() takes
-   * but threadId and sendAs (a photo, media, a caption, a reply, a forward, a
+   * but sendAs (a photo, media, a caption, a reply, a forward, a
    * poll, a contact, a location or an earlier file); returns the message_id.
    * Text that shows nothing once trimmed fails with MESSAGE_EMPTY.
    */
   sendDirectMessage(
     userId: number,
-    message: string | Omit<PostedMessage, "threadId" | "sendAs">,
+    message: string | Omit<PostedMessage, "sendAs">,
     options?: DirectChatOptions,
   ): Promise<number>;
+  /** The user sends the bot an album, as postAlbum does in a chat. */
+  sendDirectAlbum(
+    userId: number,
+    items: AlbumItem[],
+    options?: DirectChatOptions & { threadId?: number },
+  ): Promise<{ media_group_id: string; message_ids: number[] }>;
   /**
    * The user votes in a poll: option indexes, or an empty list to retract.
    * Refused as Telegram's app refuses it ("Can't answer closed poll", "Can't
@@ -1280,6 +1394,24 @@ export interface TelegramBotTestServer {
     chatId: number,
     ephemeralMessageId: number,
   ): Promise<{ exists: boolean; deleted: boolean; message?: Message }>;
+  /**
+   * The draft the bot shows in the user's private chat, or null: it goes
+   * after 30 seconds, or when the bot sends a message. Each topic has its
+   * own; without threadId, the one outside every topic.
+   */
+  getDraft(
+    userId: number,
+    options?: DirectChatOptions & { threadId?: number },
+  ): Promise<MessageDraft | null>;
+  /**
+   * The user presses the draft's Stop button: the bot gets a
+   * stopped_message_generation update. Refused when no draft with can_stop
+   * is shown.
+   */
+  stopDraft(
+    userId: number,
+    options?: DirectChatOptions & { threadId?: number },
+  ): Promise<{ draft_id: number }>;
   /** The user's private chat with the bot, newest first. */
   getDirectMessages(
     userId: number,

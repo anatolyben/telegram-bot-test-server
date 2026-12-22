@@ -837,25 +837,21 @@ it("records rejected malformed and unauthorized Bot API attempts without leaking
     ),
   ).toBe(true);
 });
-it.each([
-  "setMyDescription",
-  "setMyShortDescription",
-  "setChatMenuButton",
-  "setMyDefaultAdministratorRights",
-])("explicitly refuses %s while its state is not modelled", async (method) => {
-  const { fake, api } = await setup();
-  const result = await api(method, {
-    description: "must not pretend this was stored",
-  });
-  expect(result).toMatchObject({ status: 404, ok: false });
-  const journal = await fake.getCalls();
-  expect(journal.calls.at(-1)).toMatchObject({
-    method,
-    applied: false,
-    outcome: "rejected",
-  });
-  expect(journal.unimplemented).toContain(method);
-});
+it.each(["setMyProfilePhoto", "removeMyProfilePhoto"])(
+  "explicitly refuses %s while its state is not modelled",
+  async (method) => {
+    const { fake, api } = await setup();
+    const result = await api(method);
+    expect(result).toMatchObject({ status: 404, ok: false });
+    const journal = await fake.getCalls();
+    expect(journal.calls.at(-1)).toMatchObject({
+      method,
+      applied: false,
+      outcome: "rejected",
+    });
+    expect(journal.unimplemented).toContain(method);
+  },
+);
 
 it("serializes concurrent clock advances so a due response cannot move fake time backwards", async () => {
   const initial = 1800000000000;

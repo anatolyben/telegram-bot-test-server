@@ -508,6 +508,242 @@ export function renderText(text, entities = []) {
   return out;
 }
 
+// ── Rich messages ──────────────────────────────────────────────────────
+// https://core.telegram.org/bots/api#richmessage
+
+/** The characters of a RichText. */
+function richPlain(text) {
+  if (Array.isArray(text)) return text.map(richPlain).join("");
+  if (text === null || typeof text !== "object") return String(text ?? "");
+  if (text.type === "custom_emoji") return text.alternative_text ?? "";
+  if (text.type === "mathematical_expression") return text.expression ?? "";
+  return richPlain(text.type === "button" ? text.button?.text : text.text);
+}
+
+const RICH_TAGS = { marked: "mark", subscript: "sub", superscript: "sup" };
+
+/** A RichText: a string, a list, or a style, link or button around one. */
+export function renderRichText(text, ctx) {
+  if (Array.isArray(text))
+    return text.map((part) => renderRichText(part, ctx)).join("");
+  if (text === null || typeof text !== "object") return escapeHtml(text);
+  const inner = () => renderRichText(text.text, ctx);
+  const tag = RICH_TAGS[text.type];
+  if (tag) return `<${tag} class="tv-rich-${tag}">${inner()}</${tag}>`;
+  switch (text.type) {
+    case "mathematical_expression":
+      return el(
+        "code",
+        { class: "tv-code tv-rich-math", title: "formula" },
+        escapeHtml(text.expression),
+      );
+    case "button":
+      return renderKey(text.button ?? {}, { inline: true }, ctx);
+    case "anchor":
+      return `<span data-anchor="${escapeAttr(text.name)}"></span>`;
+    case "anchor_link":
+    case "reference_link":
+      return `<span class="tv-link" title="${escapeAttr(`#${text.anchor_name ?? text.reference_name ?? ""}`)}">${inner()}</span>`;
+    case "reference":
+      return `<span data-anchor="${escapeAttr(text.name)}">${inner()}</span>`;
+    case "custom_emoji": {
+      const tags = entityTags(text, "");
+      return `${tags.open}${escapeHtml(text.alternative_text)}${tags.close}`;
+    }
+    default: {
+      const type =
+        { url: "text_link", email_address: "email" }[text.type] ?? text.type;
+      const tags = entityTags({ ...text, type }, richPlain(text));
+      return `${tags.open}${inner()}${tags.close}`;
+    }
+  }
+}
+
+function richCaption(caption, ctx) {
+  if (!caption) return "";
+  const credit = caption.credit
+    ? ` <cite class="tv-rich-credit">${renderRichText(caption.credit, ctx)}</cite>`
+    : "";
+  return `<div class="tv-rich-caption">${renderRichText(caption.text, ctx)}${credit}</div>`;
+}
+
+const richCredit = (block, ctx) =>
+  block.credit
+    ? `<cite class="tv-rich-credit">${renderRichText(block.credit, ctx)}</cite>`
+    : "";
+
+function richTable(block, ctx) {
+  const rows = (block.cells ?? [])
+    .map((row) => {
+      const cells = row.map((cell) =>
+        el(
+          cell.is_header ? "th" : "td",
+          {
+            colspan: cell.colspan,
+            rowspan: cell.rowspan,
+            "data-align": cell.align,
+            "data-valign": cell.valign,
+          },
+          renderRichText(cell.text, ctx),
+        ),
+      );
+      return `<tr>${cells.join("")}</tr>`;
+    })
+    .join("");
+  const caption = block.caption
+    ? `<caption>${renderRichText(block.caption, ctx)}</caption>`
+    : "";
+  return el(
+    "div",
+    { class: "tv-rich-scroll" },
+    el(
+      "table",
+      {
+        class: "tv-rich-table",
+        "data-bordered": block.is_bordered === true,
+        "data-striped": block.is_striped === true,
+        "data-compact": block.is_compact === true,
+      },
+      caption,
+      rows,
+    ),
+  );
+}
+
+function richList(block, ctx) {
+  const items = (block.items ?? []).map((item) => {
+    const mark = item.has_checkbox
+      ? `<span class="tv-rich-label" role="img" aria-label="${item.is_checked ? "done" : "not done"}">${item.is_checked ? "☑" : "☐"}</span>`
+      : `<span class="tv-rich-label">${escapeHtml(item.label)}</span>`;
+    return `<li>${mark}<div class="tv-rich-item">${richBlocks(item.blocks, ctx)}</div></li>`;
+  });
+  return `<ul class="tv-rich-list">${items.join("")}</ul>`;
+}
+
+/** One RichBlock, as Telegram's apps lay it out, without its animations. */
+function richBlock(block, ctx) {
+  const text = () => renderRichText(block.text, ctx);
+  switch (block.type) {
+    case "paragraph":
+      return `<p class="tv-rich-paragraph">${text()}</p>`;
+    case "heading":
+      return el(
+        "div",
+        {
+          class: "tv-rich-heading",
+          role: "heading",
+          "aria-level": block.size,
+          "data-size": block.size,
+        },
+        text(),
+      );
+    case "pre": {
+      const tags = entityTags(block, "");
+      return `${tags.open}${text()}${tags.close}`;
+    }
+    case "footer":
+      return `<div class="tv-rich-footer">${text()}</div>`;
+    case "divider":
+      return '<hr class="tv-rich-divider">';
+    case "thinking":
+      return `<div class="tv-rich-thinking">${text()}</div>`;
+    case "mathematical_expression":
+      return `<div class="tv-rich-formula" title="formula"><code>${escapeHtml(block.expression)}</code></div>`;
+    case "anchor":
+      return `<span data-anchor="${escapeAttr(block.name)}"></span>`;
+    case "list":
+      return richList(block, ctx);
+    case "blockquote":
+    case "expandable_blockquote":
+      return el(
+        "blockquote",
+        {
+          class: "tv-blockquote",
+          "data-expandable": block.type === "expandable_blockquote",
+        },
+        richBlocks(block.blocks, ctx),
+        richCredit(block, ctx),
+      );
+    case "pullquote":
+      return `<blockquote class="tv-rich-pullquote">${text()}${richCredit(block, ctx)}</blockquote>`;
+    case "collage":
+    case "slideshow":
+      return el(
+        "div",
+        { class: `tv-rich-${block.type}` },
+        `<div class="tv-rich-frames">${(block.blocks ?? []).map((each) => richBlock(each, ctx)).join("")}</div>`,
+        richCaption(block.caption, ctx),
+      );
+    case "table":
+      return richTable(block, ctx);
+    case "details":
+      return el(
+        "details",
+        { class: "tv-rich-details", open: block.is_open === true ? "" : null },
+        `<summary>${renderRichText(block.summary, ctx)}</summary>`,
+        richBlocks(block.blocks, ctx),
+      );
+    case "map":
+      return `${locationCard(block.location ?? {})}${richCaption(block.caption, ctx)}`;
+    case "buttons":
+      return `<div class="tv-rich-buttons" data-align="${escapeAttr(block.align ?? "")}">${(block.buttons ?? []).map((button) => renderKey(button, {}, ctx)).join("")}</div>`;
+    default: {
+      const kind = block.type === "voice_note" ? "voice" : block.type;
+      const media = renderMedia({ [kind]: block[block.type] }, {}, ctx);
+      if (!media) return "";
+      return el(
+        "div",
+        { class: "tv-rich-media", "data-spoiler": block.has_spoiler === true },
+        media,
+        richCaption(block.caption, ctx),
+      );
+    }
+  }
+}
+
+function richBlocks(blocks, ctx) {
+  return (blocks ?? []).map((block) => richBlock(block, ctx)).join("");
+}
+
+/** A RichMessage's blocks. */
+export function renderRichMessage(message, ctx) {
+  return el(
+    "div",
+    { class: "tv-rich", dir: message.is_rtl ? "rtl" : null },
+    richBlocks(message.blocks, ctx),
+  );
+}
+
+/**
+ * A draft at the end of a private chat: what the bot is still writing, or
+ * "Thinking…" for an empty one, and its Stop button.
+ */
+export function renderDraft(draft, ctx) {
+  const body = draft.rich_message
+    ? renderRichMessage(draft.rich_message, ctx)
+    : draft.text
+      ? `<div class="tv-text">${renderText(draft.text, draft.entities)}</div>`
+      : '<div class="tv-rich-thinking">Thinking…</div>';
+  const stop =
+    draft.can_stop && !draft.stopped
+      ? '<div class="tv-keyboard"><div class="tv-keyboard-row"><span class="tv-key" role="button" aria-disabled="true" title="stops the draft">Stop</span></div></div>'
+      : "";
+  return el(
+    "div",
+    {
+      class: "tv-msg tv-draft",
+      "data-kind": "draft",
+      "data-draft-id": draft.draft_id,
+      "data-thread-id": draft.message_thread_id,
+      "data-chat-key": ctx.key,
+      "data-request-id": draft.request_id,
+      "data-stopped": draft.stopped === true,
+    },
+    '<span class="tv-avatar-spacer" aria-hidden="true"></span>',
+    `<div class="tv-msg-body"><div class="tv-bubble tv-bubble--bot"><div class="tv-draft-label">draft${draft.stopped ? " · stopped" : ""}</div>${topicLabel(ctx, draft.message_thread_id)}${body}</div>${stop}</div>`,
+  );
+}
+
 // ── Media ──────────────────────────────────────────────────────────────
 
 const IMAGE_URL =
@@ -908,6 +1144,7 @@ const BUTTON_ACTIONS = [
   "copy_text",
   "callback_game",
   "pay",
+  "disabled",
 ];
 
 function buttonTitle(button) {
@@ -922,6 +1159,24 @@ function buttonTitle(button) {
   return action;
 }
 
+/**
+ * One button: an inline keyboard's, or a rich message's, whose text is a
+ * RichText. The callback data shows on hover.
+ */
+function renderKey(button, { row, col, inline = false }, ctx) {
+  return `<span class="tv-key${inline ? " tv-key--inline" : ""}" role="button" aria-disabled="true"${attrs(
+    {
+      title: buttonTitle(button),
+      "data-button-text": richPlain(button.text),
+      "data-button-data": button.callback_data,
+      "data-button-url": button.url,
+      "data-button-row": row,
+      "data-button-col": col,
+      "data-button-style": button.style,
+    },
+  )}>${renderRichText(button.text ?? "", ctx)}${button.url ? '<span class="tv-key-mark" aria-hidden="true">↗</span>' : ""}</span>`;
+}
+
 function renderKeyboard(markup) {
   const rows = markup?.inline_keyboard;
   if (!Array.isArray(rows) || !rows.length) return "";
@@ -929,16 +1184,8 @@ function renderKeyboard(markup) {
     .map(
       (row, rowIndex) =>
         `<div class="tv-keyboard-row">${(row ?? [])
-          .map(
-            (button, colIndex) =>
-              `<span class="tv-key" role="button" aria-disabled="true"${attrs({
-                title: buttonTitle(button),
-                "data-button-text": button.text ?? "",
-                "data-button-data": button.callback_data,
-                "data-button-url": button.url,
-                "data-button-row": rowIndex,
-                "data-button-col": colIndex,
-              })}>${escapeHtml(button.text ?? "")}${button.url ? '<span class="tv-key-mark" aria-hidden="true">↗</span>' : ""}</span>`,
+          .map((button, colIndex) =>
+            renderKey(button, { row: rowIndex, col: colIndex }),
           )
           .join("")}</div>`,
     )
@@ -1028,6 +1275,7 @@ const SERVICE_TYPES = [
   "group_chat_created",
   "supergroup_chat_created",
   "channel_chat_created",
+  "managed_bot_created",
 ];
 
 /** The service type of a message (new_chat_members, pinned_message …), or null for a regular message. */
@@ -1073,8 +1321,8 @@ function originName(origin) {
     : title;
 }
 
-function messageSummary(message) {
-  const text = message?.text ?? message?.caption;
+function messageSummary(message, richText) {
+  const text = message?.text ?? message?.caption ?? richText;
   if (text) return oneLine(text);
   return (
     contentLabel(message) ??
@@ -1103,7 +1351,7 @@ function renderReply(item, ctx) {
     : { id: null, name: originName(external.origin) };
   const quoted = m.quote?.text ?? null;
   const target = reply ?? external;
-  const text = quoted ?? messageSummary(target);
+  const text = quoted ?? messageSummary(target, item.quoted_text);
   const thumb = imageTag(
     ctx,
     lastPhoto(target.photo)?.file_id,
@@ -1218,10 +1466,10 @@ function serviceText(item, ctx, type) {
       const pinned = m.pinned_message;
       if (item.pinned_deleted && ctx.as != null)
         return `${actor} pinned a deleted message`;
-      const what =
-        (pinned?.text ?? pinned?.caption)
-          ? quoteText(pinned.text ?? pinned.caption)
-          : escapeHtml((contentLabel(pinned) ?? "a message").toLowerCase());
+      const pinnedText = pinned?.text ?? pinned?.caption ?? item.quoted_text;
+      const what = pinnedText
+        ? quoteText(pinnedText)
+        : escapeHtml((contentLabel(pinned) ?? "a message").toLowerCase());
       return `${actor} pinned ${what}${item.pinned_deleted ? ' <span class="tv-service-detail">· since deleted</span>' : ""}`;
     }
     case "new_chat_title":
@@ -1248,6 +1496,8 @@ function serviceText(item, ctx, type) {
       return `${actor} hid the General topic`;
     case "general_forum_topic_unhidden":
       return `${actor} unhid the General topic`;
+    case "managed_bot_created":
+      return `${actor} created the bot ${escapeHtml(`@${m.managed_bot_created.bot.username}`)}`;
     case "group_chat_created":
     case "supergroup_chat_created":
       return `${actor} created the group`;
@@ -1381,10 +1631,7 @@ export function renderMessage(item, ctx, position = {}) {
   const forward = m.forward_origin
     ? `<div class="tv-forward">Forwarded from <strong>${escapeHtml(originName(m.forward_origin))}</strong></div>`
     : "";
-  const topic =
-    ctx.chat?.is_forum && m.message_thread_id != null
-      ? `<div class="tv-topic-label" data-topic-id="${escapeAttr(m.message_thread_id)}">${escapeHtml(topicName(ctx, m.message_thread_id))}</div>`
-      : "";
+  const topic = topicLabel(ctx, m.message_thread_id);
   const media = renderMedia(m, item, ctx);
   const text = m.text ?? m.caption ?? null;
   const entities = m.text != null ? m.entities : m.caption_entities;
@@ -1392,6 +1639,7 @@ export function renderMessage(item, ctx, position = {}) {
   const meta = `<span class="tv-meta">${item.deleted ? deletedMark(item, ctx) : ""}${timeTag(item.at ?? m.date * 1000, m.edit_date != null && !item.edit_hidden ? '<span class="tv-edited">edited · </span>' : "")}</span>`;
   // Reactions sit under the text, with the time at the end of their row.
   const reactions = renderReactions(item, ctx, meta);
+  const rich = m.rich_message ? renderRichMessage(m.rich_message, ctx) : "";
   const body = reactions
     ? `${text != null ? `<div class="tv-text">${renderText(text, entities)}</div>` : ""}${reactions}`
     : text != null
@@ -1404,7 +1652,14 @@ export function renderMessage(item, ctx, position = {}) {
   ]
     .filter(Boolean)
     .join(" ");
-  return `<div class="${classes.join(" ")}"${messageAttrs(item, ctx, null)}>${avatarHtml}<div class="tv-msg-body"><div class="${bubbleClass}">${context}${ephemeral}${header}${topic}${forward}${renderReply(item, ctx)}${media}${body}</div>${renderKeyboard(m.reply_markup)}</div></div>`;
+  return `<div class="${classes.join(" ")}"${messageAttrs(item, ctx, null)}>${avatarHtml}<div class="tv-msg-body"><div class="${bubbleClass}">${context}${ephemeral}${header}${topic}${forward}${renderReply(item, ctx)}${media}${rich}${body}</div>${renderKeyboard(m.reply_markup)}</div></div>`;
+}
+
+/** The topic a forum's message or draft is in, above it. */
+function topicLabel(ctx, threadId) {
+  return ctx.chat?.is_forum && threadId != null
+    ? `<div class="tv-topic-label" data-topic-id="${escapeAttr(threadId)}">${escapeHtml(topicName(ctx, threadId))}</div>`
+    : "";
 }
 
 function topicName(ctx, threadId) {
@@ -1587,7 +1842,7 @@ function evidenceMessage(item, ctx) {
   const m = item.message ?? {};
   const type = serviceType(m);
   if (type) return serviceText(item, ctx, type);
-  const text = m.text ?? m.caption;
+  const text = m.text ?? m.caption ?? item.rich_text;
   const label = contentLabel(m);
   const content = [
     label ? escapeHtml(label) : "",
@@ -2329,6 +2584,13 @@ const TYPE_LABELS = {
   private: "private",
   calls: "calls",
 };
+
+/** What a chat is called. A private chat with topics stays a private chat. */
+const typeLabel = (chat) =>
+  chat.is_forum && chat.type !== "private"
+    ? "forum"
+    : (TYPE_LABELS[chat.type] ?? chat.type);
+
 /**
  * A chat list row's second line: its latest item, a service message or an
  * event worded as the chat words it, a message after its author's name.
@@ -2404,7 +2666,7 @@ export function chatListEntries(
         : null;
     const title = entry.title ?? String(entry.id ?? entry.key);
     const badges = [
-      entry.is_forum ? "forum" : (TYPE_LABELS[entry.type] ?? entry.type),
+      typeLabel(entry),
       entry.migrated_to != null ? "upgraded" : null,
       bot?.deleted ? "deleted bot" : null,
     ].filter(Boolean);
@@ -2657,13 +2919,7 @@ export function renderPaneHeader(
     chat.title ??
     (column.ref === "calls" ? "Bot calls without a chat" : column.ref);
   const label = PANEL_LABELS[column.panel];
-  const kind = chat.type
-    ? chat.is_forum
-      ? "forum"
-      : (TYPE_LABELS[chat.type] ?? chat.type)
-    : missing
-      ? "not found"
-      : "";
+  const kind = chat.type ? typeLabel(chat) : missing ? "not found" : "";
   const members = entry?.member_count
     ? `${entry.member_count} ${entry.member_count === 1 ? "member" : "members"}`
     : null;
