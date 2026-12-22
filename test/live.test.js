@@ -5,11 +5,10 @@
 //                          updates or changes its settings
 //   TELEGRAM_LIVE_CHAT_ID  your user id, after you have sent that bot /start
 //   TELEGRAM_LIVE_ORIGIN   optional: another Bot API server to compare with
-import zlib from "node:zlib";
-
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { startTestServer } from "../src/index.js";
+import { png } from "./fixtures/png.js";
 
 const TOKEN = process.env.TELEGRAM_LIVE_TOKEN;
 const CHAT = Number(process.env.TELEGRAM_LIVE_CHAT_ID);
@@ -152,27 +151,7 @@ async function transcript(target, scenario) {
   return answers;
 }
 
-/** A black PNG image, as an upload. */
-function png(width, height) {
-  const chunk = (type, data) => {
-    const body = Buffer.concat([Buffer.from(type), data]);
-    const [length, sum] = [Buffer.alloc(4), Buffer.alloc(4)];
-    length.writeUInt32BE(data.length);
-    sum.writeUInt32BE(zlib.crc32(body));
-    return Buffer.concat([length, body, sum]);
-  };
-  const header = Buffer.alloc(13);
-  header.writeUInt32BE(width, 0);
-  header.writeUInt32BE(height, 4);
-  header[8] = 8; // bits a pixel, all gray
-  const bytes = Buffer.concat([
-    Buffer.from("\x89PNG\r\n\x1a\n", "latin1"),
-    chunk("IHDR", header),
-    chunk("IDAT", zlib.deflateSync(Buffer.alloc((width + 1) * height))),
-    chunk("IEND", Buffer.alloc(0)),
-  ]);
-  return [bytes, "a.png", "image/png"];
-}
+const image = (width, height) => [png(width, height), "a.png", "image/png"];
 const text = (content) => [Buffer.from(content), "a.txt", "text/plain"];
 const album = (...files) => [
   {
@@ -345,7 +324,7 @@ const SCENARIOS = {
         show_caption_above_media: true,
         has_spoiler: true,
       },
-      { photo: png(200, 100) },
+      { photo: image(200, 100) },
     );
     const small = sent?.photo?.[0].file_id;
     const edit = { message_id: sent?.message_id, caption: "two" };
@@ -358,7 +337,31 @@ const SCENARIOS = {
     await call("sendDocument", { document: small });
     await call("sendPhoto", { photo: "nope" });
     await call("sendPhoto");
-    await call("sendPhoto", {}, { photo: png(100, 2001) });
+    await call("sendPhoto", {}, { photo: image(100, 2001) });
+  },
+  "photos that are no image": async (call) => {
+    const whole = png(120, 80);
+    const bad = text("hello");
+    for (const bytes of ["hello", "%PDF-1.4", whole.subarray(0, 33)]) {
+      await call("sendPhoto", {}, { photo: text(bytes) });
+    }
+    await call("sendPhoto", {}, { photo: text(whole.subarray(0, -12)) });
+    await call("sendPhoto", { caption: "x".repeat(1025) }, { photo: bad });
+    const photo = (name) => ({ type: "photo", media: `attach://${name}` });
+    for (const files of [
+      { a: bad },
+      { a: image(100, 60), b: bad },
+      { a: image(100, 60), b: image(100, 2100) },
+    ]) {
+      const media = Object.keys(files).map(photo);
+      await call("sendMediaGroup", { media }, files);
+    }
+    const poll = { question: "Q?", options: [{ text: "a" }, { text: "b" }] };
+    await call("sendPoll", { ...poll, media: photo("a") }, { a: bad });
+    const sent = await call("sendPhoto", {}, { photo: image(100, 60) });
+    const edit = { message_id: sent?.message_id, media: photo("a") };
+    await call("editMessageMedia", edit, { a: bad });
+    await call("editMessageMedia", edit, { a: image(100, 2100) });
   },
   "photo sizes": async (call) => {
     const shapes = [
@@ -370,7 +373,7 @@ const SCENARIOS = {
       [100, 2000],
       [1281, 720],
       [3000, 2000],
-    ].map(([width, height]) => png(width, height));
+    ].map(([width, height]) => image(width, height));
     await call("sendMediaGroup", ...album(...shapes));
   },
   documents: async (call) => {
@@ -396,11 +399,11 @@ const SCENARIOS = {
     });
   },
   albums: async (call) => {
-    const image = png(100, 60);
-    await call("sendMediaGroup", ...album(image, png(60, 100)));
+    const first = image(100, 60);
+    await call("sendMediaGroup", ...album(first, image(60, 100)));
     await call("sendMediaGroup", ...album(text("a"), text("b")));
-    await call("sendMediaGroup", ...album(png(100, 61)));
-    await call("sendMediaGroup", ...album(image, text("a")));
+    await call("sendMediaGroup", ...album(image(100, 61)));
+    await call("sendMediaGroup", ...album(first, text("a")));
     await call("sendMediaGroup", { media: [] });
   },
   "locations, venues and contacts": async (call) => {
@@ -455,7 +458,7 @@ const SCENARIOS = {
     const photo = await call(
       "sendPhoto",
       { caption: "one", show_caption_above_media: true, has_spoiler: true },
-      { photo: png(100, 60) },
+      { photo: image(100, 60) },
     );
     const of = (message) => ({ from_chat_id, message_id: message?.message_id });
     await call("copyMessage", of(words));
@@ -523,7 +526,7 @@ const SCENARIOS = {
     ]) {
       await call(method, params);
     }
-    await call("setChatPhoto", {}, { photo: png(200, 200) });
+    await call("setChatPhoto", {}, { photo: image(200, 200) });
   },
 };
 

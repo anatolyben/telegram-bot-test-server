@@ -8,6 +8,7 @@ import {
   parseMarkdown,
   parseMarkdownV2,
 } from "../src/formatting.js";
+import { png } from "./fixtures/png.js";
 
 const TOKEN = "123456:TEST";
 const GROUP = -1001000000001;
@@ -1354,7 +1355,7 @@ describe("formatting contract regressions", () => {
     const { server, api } = await setup();
     const form = new FormData();
     form.append("chat_id", String(GROUP));
-    form.append("photo", new Blob(["photo"]), "photo.jpg");
+    form.append("photo", new Blob([png(8, 8)]), "photo.jpg");
     form.append("caption", "<b>old</b>");
     form.append("parse_mode", "HTML");
     const sent = await (

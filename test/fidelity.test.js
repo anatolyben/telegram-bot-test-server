@@ -3,6 +3,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { startTestServer } from "../src/index.js";
+import { png } from "./fixtures/png.js";
 
 const TOKEN = "123456:TEST";
 const BOT = 123456;
@@ -2267,14 +2268,7 @@ describe("answers recorded in a private chat", () => {
     return { server, ann, call, upload };
   }
 
-  /** The header of a PNG image, which is all this server reads. */
-  function png(width, height) {
-    const bytes = Buffer.alloc(33);
-    bytes.write("\x89PNG", "latin1");
-    bytes.writeUInt32BE(width, 16);
-    bytes.writeUInt32BE(height, 20);
-    return [bytes, "a.png"];
-  }
+  const image = (width, height) => [png(width, height), "a.png"];
   const sizes = ({ photo }) =>
     photo.map(({ width, height }) => `${width}x${height}`).join(" ");
 
@@ -2296,14 +2290,18 @@ describe("answers recorded in a private chat", () => {
       [2561, 1441, "90x51 320x180 800x450 1280x720 2560x1440"],
       [3000, 2000, "90x60 320x213 800x533 1280x853 2560x1707"],
     ]) {
-      const sent = await upload("sendPhoto", {}, { photo: png(side, other) });
+      const sent = await upload("sendPhoto", {}, { photo: image(side, other) });
       expect(sizes(sent.result)).toBe(expected);
     }
   });
 
   it("sends the whole photo again by the file_id of any size", async () => {
     const { server, call, upload } = await privateSetup();
-    const { result } = await upload("sendPhoto", {}, { photo: png(200, 100) });
+    const { result } = await upload(
+      "sendPhoto",
+      {},
+      { photo: image(200, 100) },
+    );
     const [small, whole] = result.photo;
     expect(small.file_unique_id).not.toBe(whole.file_unique_id);
     expect(small.file_size).toBeLessThan(whole.file_size);
@@ -2329,7 +2327,7 @@ describe("answers recorded in a private chat", () => {
     const { result } = await upload(
       "sendPhoto",
       { caption: "one", ...flags },
-      { photo: png(200, 100) },
+      { photo: image(200, 100) },
     );
     const { message_id } = result;
     const shown = {
@@ -2353,7 +2351,7 @@ describe("answers recorded in a private chat", () => {
     expect(replaced.result).not.toHaveProperty("has_media_spoiler");
 
     // Without a caption there is nothing to place, and a document has neither.
-    const bare = await upload("sendPhoto", flags, { photo: png(200, 100) });
+    const bare = await upload("sendPhoto", flags, { photo: image(200, 100) });
     expect(bare.result).not.toHaveProperty("show_caption_above_media");
     const document = await upload(
       "sendDocument",
@@ -2362,6 +2360,85 @@ describe("answers recorded in a private chat", () => {
     );
     for (const field of Object.keys(shown)) {
       expect(document.result).not.toHaveProperty(field);
+    }
+  });
+
+  it("refuses a photo that is no image Telegram takes", async () => {
+    const { call, upload } = await privateSetup();
+    const whole = png(120, 80);
+    const failed = "IMAGE_PROCESS_FAILED";
+    const send = async (bytes, params) =>
+      (await upload("sendPhoto", params, { photo: [bytes, "a.jpg"] }))
+        .description ?? "sent";
+    const box = (brand) => Buffer.from(`\0\0\0\x18ftyp${brand}\0\0\0\0`);
+    const bmp = Buffer.alloc(54);
+    bmp.write("BM", "latin1");
+    bmp.writeInt32LE(120, 18);
+    bmp.writeInt32LE(-80, 22);
+    for (const [name, bytes, taken] of [
+      ["text", Buffer.from("hello"), false],
+      ["one byte", Buffer.from("x"), false],
+      ["PDF", Buffer.from("%PDF-1.4\n%%EOF"), false],
+      ["TIFF", Buffer.from("II*\0\b\0\0\0"), false],
+      ["HEIC", box("heic"), false],
+      ["AVIF", box("avif"), false],
+      ["PNG's header", whole.subarray(0, 33), false],
+      ["PNG without its end", whole.subarray(0, -12), false],
+      ["JPEG without a size", Buffer.from("ffd8ffe00004", "hex"), false],
+      ["PNG", whole, true],
+      ["BMP", bmp, true],
+      [
+        "WebP",
+        Buffer.from(
+          "UklGRiQAAABXRUJQVlA4IBgAAAAwAQCdASoBAAEAAgA0JaQAA3AA/vuUAAA=",
+          "base64",
+        ),
+        true,
+      ],
+      ["MP4", box("isom"), true],
+    ]) {
+      expect(await send(bytes), name).toBe(
+        taken ? "sent" : `Bad Request: ${failed}`,
+      );
+    }
+    const small = await upload("sendPhoto", {}, { photo: [bmp, "a.bmp"] });
+    expect(sizes(small.result)).toBe("90x60 120x80");
+
+    // Telegram's server sees the file last, and an album names the item.
+    const bad = [Buffer.from("hello"), "a.png"];
+    expect(await send(bad[0], { caption: "x".repeat(1025) })).toBe(
+      "Bad Request: message caption is too long",
+    );
+    const album = async (...files) => {
+      const media = files.map((_, index) => ({
+        type: "photo",
+        media: `attach://file${index}`,
+      }));
+      const named = files.map((file, index) => [`file${index}`, file]);
+      return upload("sendMediaGroup", { media }, Object.fromEntries(named));
+    };
+    const item = (number, error) =>
+      `Bad Request: failed to send message #${number} with the error message "${error}"`;
+    for (const [files, description] of [
+      [[bad], item(1, failed)],
+      [[bad, bad], item(1, failed)],
+      [[image(100, 60), bad], item(2, failed)],
+      [[image(100, 60), image(100, 2100)], item(2, "PHOTO_INVALID_DIMENSIONS")],
+    ]) {
+      expect((await album(...files)).description).toBe(description);
+    }
+    const media = { type: "photo", media: "attach://a" };
+    const poll = { question: "Q?", options: [{ text: "a" }, { text: "b" }] };
+    const sent = await call("sendMessage", { text: "x" });
+    const { message_id } = sent.result;
+    for (const [method, params] of [
+      ["sendPoll", { ...poll, media }],
+      ["editMessageMedia", { message_id, media }],
+    ]) {
+      expect(await upload(method, params, { a: bad })).toMatchObject({
+        error_code: 400,
+        description: `Bad Request: ${failed}`,
+      });
     }
   });
 
@@ -2443,7 +2520,7 @@ describe("answers recorded in a private chat", () => {
       });
     }
     expect(
-      await upload("setChatPhoto", {}, { photo: png(200, 200) }),
+      await upload("setChatPhoto", {}, { photo: image(200, 200) }),
     ).toMatchObject({
       description: "Bad Request: can't change private chat photo",
     });

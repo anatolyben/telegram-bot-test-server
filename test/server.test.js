@@ -5,13 +5,14 @@ import { gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { startTestServer } from "../src/index.js";
+import { png } from "./fixtures/png.js";
 
 const TOKEN = "123456:TEST-TOKEN";
 const BOT = 123456;
 const SECOND_TOKEN = "654321:SECOND-TOKEN";
 const GROUP = -1001000000001;
 const OWNER = 5000000001;
-const PHOTO = Buffer.from("fake-jpeg-bytes");
+const PHOTO = png(8, 8);
 // A self-signed certificate for localhost, valid until 2126.
 const SELF_SIGNED = {
   key: `-----BEGIN EC PRIVATE KEY-----
