@@ -541,8 +541,8 @@ await server.post(GROUP, bob, {
   entities: [{ type: "phone_number", offset: 5, length: 15 }],
 });
 const first = await server.post(GROUP, bob, { photo });
-const [size] = (await server.getMessage(GROUP, first)).message.photo;
-await server.post(GROUP, bob, { fileId: size.file_id }); // the same file_unique_id
+const { photo: sizes } = (await server.getMessage(GROUP, first)).message;
+await server.post(GROUP, bob, { fileId: sizes.at(-1).file_id }); // the same file_unique_id
 ```
 
 People promote and demote members as in Telegram's apps: the owner, or an administrator with

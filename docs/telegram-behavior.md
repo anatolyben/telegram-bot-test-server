@@ -823,9 +823,18 @@ or animation's `width`, `height` and `duration`, a video note's `length`, an aud
 `performer`, an uploaded sticker's `emoji`, capped as the Bot API caps them (sizes at 10000,
 durations at a day). A video note's `length` over 640 then fails with `wrong video note length`, as
 in TDLib. What the sender leaves out gets a stand-in (1280x720, one second). An animation also
-carries `document`. A photo has one size: its image's, read from a PNG, GIF or JPEG header and
-scaled down to fit 2560x2560, Telegram's largest, or 800x800 when the header cannot be read.
-Telegram also lists smaller sizes. A contact keeps its `vcard`. A location with `live_period` is a
+carries `document`. A contact keeps its `vcard`.
+
+A photo lists its sizes as Telegram does, smallest first: one for each box of 90, 320, 800 and 1280
+pixels smaller than the image, then the image itself, or the image scaled to 2560 when it is larger.
+Each is scaled from the next larger one, with halves rounded down, so 1281x720 comes as 90x51,
+320x180, 800x449, 1280x719 and 1281x720. The image's size is read from a PNG, GIF or JPEG header,
+and is 800x800 when the header cannot be read. Each size has its own `file_id`, and sending any of
+them sends the whole photo. This server does not scale images: a smaller size downloads as the whole
+one, and its `file_size` is only its share of the bytes. A chat's new photo and a user's profile
+photos have one size here.
+
+A location with `live_period` is a
 live location with its `heading` and `proximity_alert_radius`, refused out of Telegram's ranges, and
 off the map with `invalid live location specified`. Coordinates are read by their leading number
 (`12abc` is 12, and text without one is 0), and a point off the map is refused only after the chat

@@ -353,7 +353,9 @@ describe("sendRichMessage", () => {
     expect(byUrl.result.rich_message.blocks).toEqual([
       {
         type: "photo",
-        photo: [expect.objectContaining({ file_id: expect.any(String) })],
+        photo: expect.arrayContaining([
+          expect.objectContaining({ file_id: expect.any(String) }),
+        ]),
         caption: { text: "A chart" },
       },
       { type: "video", video: expect.objectContaining({ duration: 1 }) },

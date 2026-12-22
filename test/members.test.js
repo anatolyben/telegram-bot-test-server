@@ -2492,20 +2492,21 @@ describe("files members post again", () => {
     const other = await fake.createUser();
     await fake.join(GROUP, other);
     const first = await fake.post(GROUP, member, { photo: BYTES });
-    const [photo] = (await fake.getMessage(GROUP, first)).message.photo;
+    const { photo } = (await fake.getMessage(GROUP, first)).message;
 
+    // Any size's file_id is the whole photo's.
     const again = await fake.post(GROUP, other, {
-      fileId: photo.file_id,
+      fileId: photo[0].file_id,
       caption: "seen this?",
     });
     expect((await fake.getMessage(GROUP, again)).message).toMatchObject({
-      photo: [photo],
+      photo,
       caption: "seen this?",
     });
     const fresh = await fake.post(GROUP, member, { photo: BYTES });
     expect(
-      (await fake.getMessage(GROUP, fresh)).message.photo[0].file_unique_id,
-    ).not.toBe(photo.file_unique_id);
+      (await fake.getMessage(GROUP, fresh)).message.photo.at(-1).file_unique_id,
+    ).not.toBe(photo.at(-1).file_unique_id);
 
     // A file the bot sent keeps its name and kind when a member posts it.
     const sent = await upload("sendDocument", {
@@ -2665,7 +2666,7 @@ describe("control routes for what members post", () => {
       { type: "phone_number", offset: 5, length: 11 },
     ]);
     expect(messages[5]).toMatchObject({
-      photo: [{ file_id }],
+      photo: expect.arrayContaining([expect.objectContaining({ file_id })]),
       caption_entities: [{ type: "phone_number", offset: 0, length: 11 }],
     });
     const direct = await control(`users/${member}/dm`, {

@@ -1328,19 +1328,29 @@ function imageSides(bytes) {
   return size?.[0] && size[1] ? size : null;
 }
 
+// The boxes Telegram fits a photo into, largest first, beside the photo itself
+// (https://core.telegram.org/api/files#image-thumbnail-types), but for the
+// smallest: a box of 90 where that page says 100.
+const PHOTO_BOXES = [2560, 1280, 800, 320, 90];
+
 /**
- * A photo's width and height, scaled down to Telegram's largest photo size,
- * "bounded by 2560x2560 pixels" (https://core.telegram.org/api/files); none
- * when its header is unreadable.
+ * A photo's sizes, smallest first, as Telegram answers sendPhoto: one for each
+ * box smaller than the image, and the image itself, or its 2560 box when it is
+ * larger. Each is scaled from the next larger one and rounds halves down. An
+ * image whose header is unreadable counts as 800x800.
  */
 function photoDimensions(bytes) {
-  const size = imageSides(bytes);
-  if (!size) return {};
-  const scale = Math.min(1, 2560 / Math.max(...size));
-  return {
-    width: Math.round(size[0] * scale),
-    height: Math.round(size[1] * scale),
-  };
+  let [width, height] = imageSides(bytes) ?? [800, 800];
+  const sizes = [{ width, height }];
+  for (const box of PHOTO_BOXES) {
+    const longest = Math.max(width, height);
+    if (longest <= box) continue;
+    const fit = (side) => Math.max(1, Math.ceil((side * box) / longest - 0.5));
+    [width, height] = [fit(width), fit(height)];
+    if (box === PHOTO_BOXES[0]) sizes.pop();
+    sizes.unshift({ width, height });
+  }
+  return sizes;
 }
 
 // "10 MB max size for photos, 50 MB for other files", and "The maximum file
@@ -5146,7 +5156,7 @@ export async function startTestServer({
     if (bytes.length === 0) throw new TelegramError(400, "PHOTO_INVALID");
     chat.photo = registerPhoto(bytes);
     const message = addMessage(chat, actor, {
-      new_chat_photo: photoSizes(chat.photo),
+      new_chat_photo: [photoSize(chat.photo)],
     });
     await emit("message", message);
     return { message_id: message.message_id };
@@ -5470,7 +5480,7 @@ export async function startTestServer({
    */
   function registerFile(bytes, kind, meta = {}) {
     // A photo's size is its image's; its sender says nothing about it.
-    const said = kind === "photo" ? photoDimensions(bytes) : meta;
+    const said = kind === "photo" ? photoDimensions(bytes).at(-1) : meta;
     const fileName = said.file_name ?? bytes.fileName;
     const mimeType =
       said.mime_type ??
@@ -5530,12 +5540,29 @@ export async function startTestServer({
    * seenBy turns into each other bot's own.
    */
   function fileView(file) {
-    const { data, ids: _ids, ...described } = file;
+    const {
+      data: _data,
+      ids: _ids,
+      sizes: _sizes,
+      whole: _whole,
+      ...described
+    } = file;
     return {
       file_id: fileIdFor(file, bot.id),
-      size: data.length,
+      size: fileSize(file),
       ...described,
     };
+  }
+
+  /**
+   * A file's size in bytes. A photo's smaller size holds the whole image (see
+   * photoSizes), and is given its share of the image's bytes, so that the
+   * largest file_size is still the largest photo's.
+   */
+  function fileSize({ data, whole, width, height }) {
+    if (!whole) return data.length;
+    const share = (width * height) / (whole.width * whole.height);
+    return Math.max(1, Math.round(data.length * share));
   }
 
   /** Where a bot downloads a file, under its own file_id. */
@@ -5655,7 +5682,7 @@ export async function startTestServer({
         );
       }
       if (held.botId !== caller.id) throw new TelegramError(400, mediaEmpty);
-      const view = fileView(held.file);
+      const view = fileView(held.file.whole ?? held.file);
       return heldKind === "live_photo" && kind !== "live_photo"
         ? { ...view, kind: "video" }
         : view;
@@ -5799,19 +5826,27 @@ export async function startTestServer({
   }
 
   /**
-   * A photo's sizes. Telegram lists several, each bounded by a box from
-   * 100x100 up; here there is one, the largest.
+   * A photo's sizes, smallest first (photoDimensions). Each is a file of its
+   * own, with a file_id that sends the whole photo again. This server does not
+   * scale images, so a smaller size downloads as the whole one.
    */
   function photoSizes(photo) {
-    return [
-      {
-        file_id: photo.file_id,
-        file_unique_id: photo.file_unique_id,
-        width: photo.width ?? 800,
-        height: photo.height ?? 800,
-        file_size: photo.size,
-      },
-    ];
+    const { file } = files.get(photo.file_id);
+    file.sizes ??= photoDimensions(file.data)
+      .slice(0, -1)
+      .map((size) => ({
+        ...size,
+        kind: "photo",
+        data: file.data,
+        whole: file,
+        file_unique_id: fileUniqueId(),
+        ids: {},
+      }));
+    return [...file.sizes.map(fileView), photo].map(photoSize);
+  }
+
+  function photoSize({ file_id, file_unique_id, width, height, size }) {
+    return { file_id, file_unique_id, width, height, file_size: size };
   }
 
   // ── Bot API ────────────────────────────────────────────────────────────
@@ -6166,7 +6201,7 @@ export async function startTestServer({
       const photos = (user.photos ?? []).slice(offset, offset + limit);
       return {
         total_count: user.photos?.length ?? 0,
-        photos: photos.map(photoSizes),
+        photos: photos.map((photo) => [photoSize(photo)]),
       };
     },
     getFile: (p, caller) => {
@@ -6186,7 +6221,7 @@ export async function startTestServer({
       return {
         file_id: p.file_id,
         file_unique_id: held.file.file_unique_id,
-        file_size: held.file.data.length,
+        file_size: fileSize(held.file),
         file_path: filePath(held.file, p.file_id),
       };
     },
@@ -7101,7 +7136,7 @@ export async function startTestServer({
       chat.photo = registerPhoto(p.photo);
       void emit(
         "message",
-        addMessage(chat, caller, { new_chat_photo: photoSizes(chat.photo) }),
+        addMessage(chat, caller, { new_chat_photo: [photoSize(chat.photo)] }),
       );
       return true;
     },
@@ -12822,7 +12857,7 @@ export async function startTestServer({
         "file_id names a chat photo, which no message carries",
       );
     }
-    const view = fileView(held.file);
+    const view = fileView(held.file.whole ?? held.file);
     return view.kind === "live_photo" ? { ...view, kind: "video" } : view;
   }
 
