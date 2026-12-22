@@ -4042,13 +4042,12 @@ export async function startTestServer({
       const { queue } = sentUpdates.get(updateKey(record.id, update.update_id));
       let state = record.sending.get(update.update_id);
       if (!state) {
-        loaded ??= ++readyOrder;
+        loaded ??= { readyAt: clock.now(), order: ++readyOrder };
         state = {
           receipt: newAttempt(record, update.update_id),
           delay: 1,
           fails: 0,
-          readyAt: clock.now(),
-          order: loaded,
+          ...loaded,
         };
         record.sending.set(update.update_id, state);
       }

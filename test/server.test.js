@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import http from "node:http";
 import https from "node:https";
 import { gzipSync } from "node:zlib";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { startTestServer } from "../src/index.js";
 import { png } from "./fixtures/png.js";
@@ -508,6 +508,29 @@ describe("webhook delivery", () => {
     await Promise.all([first, second]);
     await fake.drainDeliveries();
     expect(arrivals()).toEqual(["A0", "B0", "A1", "B1", "A1"]);
+  });
+
+  it("loads the updates pending when a webhook starts at one moment, however long it takes", async () => {
+    const { fake, api, newUser } = await setup();
+    const hook = await startScriptedReceiver();
+    const ann = await newUser();
+    const bob = await newUser();
+    await fake.sendDirectMessage(bob, "B0");
+    await fake.sendDirectMessage(ann, "A0");
+
+    // Every look at the clock finds it a millisecond later.
+    let time = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => ++time);
+    try {
+      await api("setWebhook", { url: hook.url, max_connections: 1 });
+      await fake.drainDeliveries();
+    } finally {
+      clock.mockRestore();
+    }
+    expect(hook.requests.map(({ update }) => update.message.text)).toEqual([
+      "A0",
+      "B0",
+    ]);
   });
 
   it("sends exactly Telegram's webhook request headers", async () => {
