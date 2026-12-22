@@ -1759,7 +1759,9 @@ pnpm test
 TELEGRAM_LIVE_TOKEN=<token> TELEGRAM_LIVE_CHAT_ID=<user id> pnpm vitest run test/live.test.js
 ```
 
-It covers text messages, their edits and inline keyboards in a private chat, not the whole server.
+It covers what a bot does on its own in a private chat: text, photos, documents, albums, locations,
+polls, reactions, copies, forwards, pins, edits and inline keyboards. It does not cover groups,
+updates, or video and audio files.
 
 `pnpm bench`, `node bench/reuse.mjs` and `node --expose-gc bench/scaling.mjs` measure the server.
 The scaling benchmark accepts `BENCH_HISTORY`, `BENCH_MESSAGES`, `BENCH_OBSERVERS` and
