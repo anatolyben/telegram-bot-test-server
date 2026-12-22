@@ -911,8 +911,14 @@ A button's URL is checked and rewritten as TDLib does it: `example.com` comes ba
 `http://example.com/`, and a host without a dot, `http://localhost:3000` included, fails with
 `inline keyboard button URL 'http://localhost:3000' is invalid: Wrong HTTP URL`. `web_app` and
 `login_url` take only HTTPS links. A `tg://user?id=` link to a user this server does not know fails
-with `BUTTON_USER_INVALID`. The URLs are checked once the chat, and a reply's or an edit's message,
-are found, and before the text's length.
+with `BUTTON_USER_INVALID`, and a link to an IPv6 address, such as `http://[::1]:3000`, with
+`BUTTON_URL_INVALID`; an IPv4 address, `http://127.0.0.1:3000` included, is allowed. The URLs are
+checked once the chat, and a reply's or an edit's message, are found, and before the text's length;
+the user and the IPv6 address only after that, with the length of `callback_data`.
+
+Telegram also refuses a `login_url` whose domain is not the one linked to the bot in BotFather, with
+`BOT_DOMAIN_INVALID`. A bot has no such domain here, so any HTTPS link passes, and a bot whose
+domain is not set works against this server and fails on Telegram.
 
 ### Callback queries
 
