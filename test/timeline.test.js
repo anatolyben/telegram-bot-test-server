@@ -68,7 +68,7 @@ it("keeps on each receipt the description its answer carried, already when the o
     (await api("deleteMessage", { chat_id: CHAT, message_id: 999 }))
       .description,
   ).toBe("Bad Request: message to delete not found");
-  await api("setMyDescription", { description: "x" });
+  await api("removeMyProfilePhoto");
   await api("setWebhook", { url: "http://127.0.0.1:9/hook" });
   await api("deleteWebhook");
   await api("getMe", {}, "999:WRONG");
@@ -93,7 +93,7 @@ it("keeps on each receipt the description its answer carried, already when the o
     Object.fromEntries(calls.map((call) => [call.method, call.description])),
   ).toEqual({
     deleteMessage: "Bad Request: message to delete not found",
-    setMyDescription: "Not Found: method not found",
+    removeMyProfilePhoto: "Not Found: method not found",
     setWebhook: "Webhook was set",
     deleteWebhook: "Webhook was deleted",
     getChat: "Bad Request: chat <b>gone</b>",

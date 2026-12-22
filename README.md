@@ -982,6 +982,19 @@ await server.post(forum, OWNER, { text: "How do I start?", threadId: topic });
 
   Details under [Topics in private chats][behavior-private-topics].
 
+- **Managed bots.** With `managesBots`, or once the bot turns it on with `setMySettings`, people
+  create bots it manages, as from its `t.me/newbot` link. The bot gets `managed_bot` and fetches the
+  new bot's token with `getManagedBotToken`:
+
+  ```js
+  const helper = await server.createManagedBot(USER, {
+    link: "https://t.me/newbot/example_bot/helper_bot?name=Helper",
+  });
+  await server.sendDirectMessage(USER, "/start", { botId: helper.id });
+  ```
+
+  Details under [Managed bots][behavior-managed-bots].
+
 ### Failures, flood control and time
 
 #### Injected failures
@@ -1769,6 +1782,7 @@ MIT
 [behavior-delivery]: https://github.com/anatolyben/telegram-bot-test-server/blob/main/docs/telegram-behavior.md#update-delivery
 [behavior-privacy]: https://github.com/anatolyben/telegram-bot-test-server/blob/main/docs/telegram-behavior.md#privacy-mode
 [behavior-topics]: https://github.com/anatolyben/telegram-bot-test-server/blob/main/docs/telegram-behavior.md#forum-topics
+[behavior-managed-bots]: https://github.com/anatolyben/telegram-bot-test-server/blob/main/docs/telegram-behavior.md#managed-bots
 [behavior-private-topics]: https://github.com/anatolyben/telegram-bot-test-server/blob/main/docs/telegram-behavior.md#topics-in-private-chats
 [behavior-upgrade]: https://github.com/anatolyben/telegram-bot-test-server/blob/main/docs/telegram-behavior.md#basic-groups-and-the-upgrade
 [behavior]: https://github.com/anatolyben/telegram-bot-test-server/blob/main/docs/telegram-behavior.md

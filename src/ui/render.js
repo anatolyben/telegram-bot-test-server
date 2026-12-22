@@ -1275,6 +1275,7 @@ const SERVICE_TYPES = [
   "group_chat_created",
   "supergroup_chat_created",
   "channel_chat_created",
+  "managed_bot_created",
 ];
 
 /** The service type of a message (new_chat_members, pinned_message …), or null for a regular message. */
@@ -1495,6 +1496,8 @@ function serviceText(item, ctx, type) {
       return `${actor} hid the General topic`;
     case "general_forum_topic_unhidden":
       return `${actor} unhid the General topic`;
+    case "managed_bot_created":
+      return `${actor} created the bot ${escapeHtml(`@${m.managed_bot_created.bot.username}`)}`;
     case "group_chat_created":
     case "supergroup_chat_created":
       return `${actor} created the group`;

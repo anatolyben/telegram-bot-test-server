@@ -45,6 +45,7 @@ const PREVIEW_SERVICE = [
   "forum_topic_reopened",
   "general_forum_topic_hidden",
   "general_forum_topic_unhidden",
+  "managed_bot_created",
 ];
 
 /**
