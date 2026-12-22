@@ -279,14 +279,20 @@ const SCENARIOS = {
       "ftp://example.com",
       "not a url",
       "tg://user?id=1",
+      "http://127.0.0.1:3000",
+      "http://[::1]:3000",
     ].map((url) => ({ url }));
     const apps = [
       "https://example.com",
       "http://example.com",
       "https://localhost",
+      "https://[::1]:3000",
     ].map((url) => ({ web_app: { url } }));
-    const login = { login_url: { url: "http://example.com" } };
-    for (const action of [...links, ...apps, login]) {
+    // An allowed login link needs the bot's own domain, so none is here.
+    const logins = ["http://example.com", "https://[::1]:3000"].map((url) => ({
+      login_url: { url },
+    }));
+    for (const action of [...links, ...apps, ...logins]) {
       await call("sendMessage", { text: "x", ...button("Go", action) });
     }
     const bad = button("Go", { url: "nope" });

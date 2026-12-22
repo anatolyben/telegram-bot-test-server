@@ -540,6 +540,13 @@ describe("messages and buttons", () => {
         "link to a user can't be used in login URL buttons",
       ],
       [{ url: "tg://user?id=1" }, "BUTTON_USER_INVALID"],
+      // Telegram takes an IPv4 address, but no IPv6 one.
+      ...[
+        { url: "http://[::1]:3000" },
+        { url: "[2606:4700:4700::1111]" },
+        { web_app: { url: "https://[::1]/" } },
+        { login_url: { url: "https://[::1]/" } },
+      ].map((button) => [button, "BUTTON_URL_INVALID"]),
     ]) {
       expect(await send(button)).toMatchObject({
         status: 400,
