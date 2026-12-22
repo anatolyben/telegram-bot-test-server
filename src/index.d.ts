@@ -57,6 +57,11 @@ export interface TelegramBotTestServerOptions {
    */
   usersCreateTopics?: boolean;
   /**
+   * People may create bots the first bot manages (createManagedBot). The bot
+   * can change it with setMySettings. Default false.
+   */
+  managesBots?: boolean;
+  /**
    * The first bot's Telegram Login client secret (its client id is the bot
    * id). Default: a random secret, readable from GET /_fake/bot.
    */
@@ -882,9 +887,45 @@ export interface TelegramBotTestServer {
     topicsEnabled?: boolean;
     /** Users may create them, as the usersCreateTopics option. Default false. */
     usersCreateTopics?: boolean;
+    /** People may create bots it manages, as the managesBots option. Default false. */
+    managesBots?: boolean;
   }): Promise<{ id: number; is_bot: true; username: string }>;
   /**
-   * Delete a bot added with addBot: it leaves every chat it is in, and its
+   * The user creates a bot that another bot manages, which gets managed_bot,
+   * and for a button then managed_bot_created. Fails with Telegram's errors,
+   * such as MANAGER_PERMISSION_MISSING or USERNAME_OCCUPIED.
+   */
+  createManagedBot(
+    userId: number,
+    bot: {
+      /** The bot that manages it; default the first, or the link's. */
+      managerId?: number;
+      /** 1-64 characters; default what the link or button suggests. */
+      name?: string;
+      /** It must end in "bot"; default what the link or button suggests. */
+      username?: string;
+      /** The manager's https://t.me/newbot/<manager>/<username>?name=<name>. */
+      link?: string;
+      /** The manager's message with a request_managed_bot button. */
+      messageId?: number;
+      /** The button's request_id, when the message has several. */
+      requestId?: number;
+    },
+  ): Promise<{
+    id: number;
+    is_bot: true;
+    first_name: string;
+    username: string;
+    token: string;
+  }>;
+  /**
+   * The bot's owner replaces its token in BotFather; returns the new one. The
+   * old one gets 401 and its webhook is gone, and a managed bot's manager gets
+   * managed_bot. The first bot's token can't be replaced.
+   */
+  replaceBotToken(botId: number): Promise<string>;
+  /**
+   * Delete a bot added with addBot or createManagedBot: it leaves every chat it is in, and its
    * token gets 401 Unauthorized from then on. The first bot can't be deleted.
    */
   deleteBot(botId: number): Promise<{ deleted: true }>;

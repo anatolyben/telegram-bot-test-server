@@ -40,6 +40,8 @@ The full reference of the local test server. The [README](../README.md) has the 
 - `topicsEnabled` (default `false`): the first bot runs in threaded mode: its private chats have
   [topics](telegram-behavior.md#topics-in-private-chats). `usersCreateTopics` (default `false`):
   users may create, rename and delete them. `setMySettings` changes both.
+- `managesBots` (default `false`): people may create bots the first bot manages
+  ([Managed bots](telegram-behavior.md#managed-bots)). `setMySettings` changes it.
 - `unimplemented` (default `"error"`): Telegram's 404 for an unsupported method, or `"ok"`: `true`
   for one that returns True ([Supported Bot API methods](#supported-bot-api-methods)).
 - `floodControl` (default `false`): hold or refuse sends over Telegram's published limits
@@ -245,18 +247,26 @@ the first bot is the default.
 **Bots and chats**
 
 - `addBot({ token, username, firstName, loginClientSecret, supportsJoinRequestQueries,
-  privacyMode, topicsEnabled, usersCreateTopics })`: another bot, with its own webhook or update
-  queue; it is in no chat yet. `privacyMode` (default `false`) runs it in privacy mode, and
-  `topicsEnabled` and `usersCreateTopics` (default `false`) are as the first bot's options. Returns
-  the bot's user, with its `id`.
-- `deleteBot(botId)`: a bot `addBot` added is deleted. Its token gets 401 `Unauthorized` from then
-  on, and a waiting `getUpdates` answers at once with what is pending. It leaves every chat it is
-  in, as with `leaveChat`, and is `left` there; Telegram does not document what a deleted bot's
-  chats see, so this is unverified.
-  It stays a user that earlier messages name, and a press on its buttons goes unanswered. The
-  message log, the viewer and recordings keep its messages, calls and private chats, and the
-  viewer tags it as a deleted bot; `getBotUpdates` no longer takes its id. The first bot can't be
-  deleted. Returns `{ deleted: true }`.
+  privacyMode, topicsEnabled, usersCreateTopics, managesBots })`: another bot, with its own webhook
+  or update queue; it is in no chat yet. `privacyMode` (default `false`) runs it in privacy mode,
+  and `topicsEnabled`, `usersCreateTopics` and `managesBots` (default `false`) are as the first
+  bot's options. Returns the bot's user, with its `id`.
+- `createManagedBot(userId, { managerId, name, username, link, messageId, requestId })`: the user
+  creates a bot that another bot manages (`managerId`, by default the first), which gets
+  `managed_bot`. A `link` is the manager's `t.me/newbot` link, and `messageId` its message with a
+  `request_managed_bot` button in their private chat (`requestId` names one of several); `name` and
+  `username` then default to what they suggest. Returns the bot's user with its `token`
+  ([Managed bots](telegram-behavior.md#managed-bots)).
+- `replaceBotToken(botId)`: the bot's owner replaces its token in BotFather; returns the new one.
+  The old token gets 401 from then on, its webhook is gone, and a managed bot's manager gets
+  `managed_bot`. The first bot's token can't be replaced.
+- `deleteBot(botId)`: a bot `addBot` or `createManagedBot` added is deleted. Its token gets 401
+  `Unauthorized` from then on, and a waiting `getUpdates` answers at once with what is pending. It
+  leaves every chat it is in, as with `leaveChat`, and is `left` there; Telegram does not document
+  what a deleted bot's chats see, so this is unverified. It stays a user that earlier messages name,
+  and a press on its buttons goes unanswered. The message log, the viewer and recordings keep its
+  messages, calls and private chats, and the viewer tags it as a deleted bot; `getBotUpdates` no
+  longer takes its id. The first bot can't be deleted. Returns `{ deleted: true }`.
 - `createChat({ ownerId, title, type, ownerName, isForum, ownerAnonymous })`: a new supergroup,
   forum (`isForum`), basic group (`type: "group"`) or channel (`type: "channel"`) with no bot in
   it; returns its id. With `ownerAnonymous` (default `false`), a supergroup's owner stays
@@ -534,8 +544,13 @@ the query of a `GET`. The first bot is the default.
 - `GET webhook`: the first bot's registered webhook.
 - `POST bots`: add a bot
   `{ token, username, first_name?, login_client_secret?, supports_join_request_queries?,
-  privacy_mode?, has_topics_enabled?, allows_users_to_create_topics? }`; it is in no chat yet.
-- `GET bots`: every bot, with its webhook URL and `login_client_secret`.
+  privacy_mode?, has_topics_enabled?, allows_users_to_create_topics?, can_manage_bots? }`; it is in
+  no chat yet.
+- `GET bots`: every bot, with its webhook URL and `login_client_secret`, and a managed bot's
+  `owner_id` and `manager_id`.
+- `POST users/:id/bots`: the user creates a managed bot
+  `{ manager_id?, name?, username?, link?, message_id?, request_id? }`, as `createManagedBot` does.
+- `POST bots/:id/token`: the bot's owner replaces its token; returns `{ token }`.
 - `DELETE bots/:id`: delete a bot added with `POST bots`, as `deleteBot` does; returns
   `{ deleted: true }`.
 - `POST chats`: create
@@ -641,7 +656,12 @@ restore while the server is busy answers 409, and an unknown handle 404.
 These read or change the server's state:
 
 - **Updates and the bot:** `getMe`, `getUpdates`, `setWebhook`, `deleteWebhook`, `getWebhookInfo`,
-  `setMyCommands`, `deleteMyCommands`, `getMyCommands`, `setMySettings`.
+  `setMyCommands`, `deleteMyCommands`, `getMyCommands`, `setMySettings`, `setMyName`, `getMyName`,
+  `setMyDescription`, `getMyDescription`, `setMyShortDescription`, `getMyShortDescription`,
+  `setChatMenuButton`, `getChatMenuButton`, `setMyDefaultAdministratorRights`,
+  `getMyDefaultAdministratorRights`.
+- **Managed bots:** `getManagedBotToken`, `replaceManagedBotToken`, `getManagedBotAccessSettings`,
+  `setManagedBotAccessSettings`.
 - **Chats and members:** `getChat`, `getChatMember`, `getChatAdministrators`, `getChatMemberCount`,
   `getUserProfilePhotos`, `leaveChat`, `restrictChatMember`, `banChatMember`, `unbanChatMember`,
   `promoteChatMember`, `setChatAdministratorCustomTitle`, `setChatPermissions`, `setChatTitle`,
@@ -668,22 +688,17 @@ These read or change the server's state:
 - **Business:** `getBusinessConnection`, and `sendMessage`, `sendRichMessage`, `editMessageText` and
   `editMessageReplyMarkup` with `business_connection_id`.
 
-These are not modeled: `setMyDescription`, `setMyShortDescription`, `setChatMenuButton`,
-`setMyDefaultAdministratorRights`.
-
-They, any other method not listed, `editMessageCaption` and `editMessageMedia` with
-`business_connection_id`, `createForumTopic` and `editForumTopic` with a custom emoji icon,
-`setMySettings` with a setting not modeled ([The bot's
-settings](telegram-behavior.md#the-bots-settings)), and the topic and rich message calls no source
-gives Telegram's answer to ([Forum topics][behavior-topics],
-[Rich messages](telegram-behavior.md#rich-messages)) get Telegram's answer to a
-method it does not know: 404 `Not Found: method not found`, so a test cannot pass against behavior
-the server does not have.
-`getCalls()` (`GET /_fake/calls`) lists the unsupported methods called (the business edits as, for
-example, `editMessageCaption with business_connection_id`), and `log` reports each once. With
-`unimplemented: "ok"`, an unsupported method that Telegram documents as returning `True` answers
-`true` instead; any other still gets the 404. Methods are added when a real bot needs them; the
-goal is not full coverage of the Bot API.
+Any other method, `editMessageCaption` and `editMessageMedia` with `business_connection_id`,
+`createForumTopic` and `editForumTopic` with a custom emoji icon, `setMySettings` with a setting not
+modeled ([The bot's settings](telegram-behavior.md#the-bots-settings)), and the topic, rich message,
+bot text and managed bot calls no source gives Telegram's answer to ([Forum
+topics][behavior-topics], [Rich messages](telegram-behavior.md#rich-messages)) get Telegram's answer
+to a method it does not know: 404 `Not Found: method not found`, so a test cannot pass against
+behavior the server does not have. `getCalls()` (`GET /_fake/calls`) lists the unsupported methods
+called (the business edits as, for example, `editMessageCaption with business_connection_id`), and
+`log` reports each once. With `unimplemented: "ok"`, an unsupported method that Telegram documents
+as returning `True` answers `true` instead; any other still gets the 404. Methods are added when a
+real bot needs them; the goal is not full coverage of the Bot API.
 
 Method names are case-insensitive. Parameters come as a query string, JSON, or URL-encoded or
 multipart form data, read as Telegram's server reads them: a body of any other type is ignored, a

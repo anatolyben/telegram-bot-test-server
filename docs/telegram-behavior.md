@@ -28,7 +28,8 @@ byte identical.
   [adding the bot through a link](#adding-the-bot-through-a-link),
   [service messages about the bot itself](#service-messages-about-the-bot-itself),
   [forum topics](#forum-topics), [topics in private chats](#topics-in-private-chats),
-  [the bot's settings](#the-bots-settings), [business connections](#business-connections),
+  [the bot's settings](#the-bots-settings), [managed bots](#managed-bots),
+  [business connections](#business-connections),
   [command menus](#command-menus)
 - [Messages](#messages): [what members send](#what-members-send),
   [posts on behalf of a chat](#posts-on-behalf-of-a-chat), [entities](#entities),
@@ -457,14 +458,63 @@ topic's; so that it is no topic's, a topic made first of all takes the id 2 here
 ### The bot's settings
 
 `setMySettings` changes `has_topics_enabled`, `allows_users_to_create_topics`, `has_topic_sidebar`,
-`can_read_all_group_messages` ([privacy mode](#privacy-mode)), `supports_join_request_queries` and
-`can_join_groups`, and `getMe` shows each. With `can_join_groups` false nobody can add the bot to a
-group ([`BOT_GROUPS_BLOCKED`](https://core.telegram.org/method/channels.inviteToChannel)); it stays
-in those it is in. `inline_feedback_share_denominator` must be 0, 1, 10, 100 or 1000
-(`invalid share denominator specified`), and `callback_query_mode` one of the documented ones
-(`unsupported callback query mode specified`). This server does not model the other settings, so one
-passes when it asks for what the server does anyway, such as `supports_guest_queries` false. Else
-the call changes nothing and is reported as unimplemented.
+`can_read_all_group_messages` ([privacy mode](#privacy-mode)), `supports_join_request_queries`,
+`can_join_groups` and `can_manage_bots` ([managed bots](#managed-bots)), and `getMe` shows each.
+With `can_join_groups` false nobody can add the bot to a group
+([`BOT_GROUPS_BLOCKED`](https://core.telegram.org/method/channels.inviteToChannel)); it stays in
+those it is in. `inline_feedback_share_denominator` must be 0, 1, 10, 100 or 1000 (`invalid share
+denominator specified`), and `callback_query_mode` one of the documented ones (`unsupported callback
+query mode specified`). This server does not model the other settings, so one passes when it asks
+for what the server does anyway, such as `supports_guest_queries` false. Else the call changes
+nothing and is reported as unimplemented.
+
+`setMyName`, `setMyDescription` and `setMyShortDescription` keep a text for each `language_code`
+(two lower-case letters, else `invalid language code specified`) and one for every other language,
+and an empty text removes it. Unverified: `getMyDescription` and the others for a language without
+its own text answer the one for every other language here. No source gives Telegram's answer to a
+text over the documented length (64, 512 and 120 characters), or to an empty name for every
+language, so both are reported as unimplemented.
+
+`setChatMenuButton` without `chat_id` sets the button for every user, `commands` at first; there the
+type `default` [has no effect][menu-docs]. With one it sets that user's own, which `default` takes
+away, and `getChatMenuButton` answers `default` for a user without one. A `web_app` button needs a
+text and an HTTPS URL (TDLib `set_menu_button`). `setMyDefaultAdministratorRights` keeps rights for
+groups and for channels, drops those such a chat does not have, and adds `can_manage_chat` to any
+other; none clears them (TDLib `AdministratorRights`). They are only what an app suggests, so
+`addBotViaLink` does not use them. Not modeled: the bot's profile photo.
+
+### Managed bots
+
+A person can create a bot that another bot, its manager, may control too ([managed
+bots][managed-docs]). The manager needs `can_manage_bots`, set in BotFather (`managesBots`) or by
+`setMySettings`. `createManagedBot` does what the person's app does, from the manager's
+[`t.me/newbot/<manager>/<username>?name=<name>` link][newbot-links], from a `request_managed_bot`
+button, or with a name and username alone; the person may change what the link or button suggests,
+and the app appends `bot` to a suggested username without it. It fails with the errors of
+[`bots.createBot`](https://core.telegram.org/method/bots.createBot): `MANAGER_PERMISSION_MISSING`,
+`NAME_INVALID` (1 to 64 characters), `USERNAME_INVALID`, `USERNAME_SUFFIX_MISSING` and
+`USERNAME_OCCUPIED`. Unverified: which comes first when several apply. Not modeled: how many bots a
+person may own, and the other username endings Telegram Premium allows.
+
+The manager gets `managed_bot` with the person and the bot, and, for a button, then a message with
+`managed_bot_created` from the person. Such a button is for private chats only (`managed bots can be
+requested in private chats only`); no source gives Telegram's answer to one from a bot without
+`can_manage_bots`, which is reported as unimplemented. The new bot has privacy mode on, as [every
+new bot](https://core.telegram.org/bots/features#privacy-mode), and as any other it can't write to
+its owner before they write to it.
+
+`getManagedBotToken` gives the manager the bot's token, and `replaceManagedBotToken` a new one. The
+old token gets 401 at once and its webhook is gone, while updates the bot has not confirmed wait for
+the new token: the Bot API server keeps webhooks by token and updates by bot (Client.cpp
+`on_closed`). `replaceBotToken` is the owner doing the same in BotFather. Either way the manager
+gets `managed_bot`, as "the token ... of a managed bot was changed"; unverified when the manager
+itself replaced it. A bot that is not the manager gets `BOT_INVALID`, unverified, or `user not
+found` for a bot it has never seen.
+
+With `setManagedBotAccessSettings` only the owner and up to 10 `added_user_ids` reach the bot:
+anyone else's private messages, presses and topics are refused here. Unverified: what Telegram's app
+says, what the settings do in groups, and whether the bot may still write to the others; here it
+may. Not modeled: giving the bot to another owner.
 
 ### Business connections
 
@@ -1202,6 +1252,9 @@ update again this way, so such a press to a bot without a webhook is refused bef
 
 [privacy-mode]: https://core.telegram.org/bots/features#privacy-mode
 [bots-faq]: https://core.telegram.org/bots/faq#what-messages-will-my-bot-get
+[managed-docs]: https://core.telegram.org/api/bots/managed-bots
+[menu-docs]: https://core.telegram.org/api/bots/menu
+[newbot-links]: https://core.telegram.org/api/links#managed-bot-creation-request-links
 [forum-docs]: https://core.telegram.org/api/forum
 [bot-api-chat-member-administrator]: https://core.telegram.org/bots/api#chatmemberadministrator
 [ephemeral-docs]: https://core.telegram.org/bots/api#ephemeral-messages-and-commands

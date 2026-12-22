@@ -247,6 +247,9 @@ const OBJECT_PARAMS = new Set([
   "caption_entities",
   "reaction",
   "rich_message",
+  "added_user_ids",
+  "menu_button",
+  "rights",
 ]);
 // The colors of a topic's icon
 // (https://core.telegram.org/bots/api#createforumtopic).
@@ -254,12 +257,18 @@ const TOPIC_COLORS = new Set([
   0x6fb9f0, 0xffd67e, 0xcb86db, 0x8eee98, 0xff93b2, 0xfb6f5f,
 ]);
 const TOPIC_COLOR = 0x6fb9f0;
+// The texts a bot sets about itself, one per language, and their longest
+// lengths (https://core.telegram.org/bots/api#setmyname and after).
+const BOT_TEXTS = Object.freeze({
+  name: { method: "setMyName", max: 64 },
+  description: { method: "setMyDescription", max: 512 },
+  short_description: { method: "setMyShortDescription", max: 120 },
+});
 // The bot settings of setMySettings this server has in one state only.
 const FIXED_SETTINGS = Object.freeze({
   supports_inline_queries: false,
   needs_inline_query_location: false,
   can_connect_to_business: true,
-  can_manage_bots: false,
   supports_guest_queries: false,
   can_communicate_with_bots: false,
 });
@@ -1806,6 +1815,48 @@ function botLink(url) {
   return null;
 }
 
+/**
+ * What a managed bot creation request link asks for: the manager bot, and
+ * the username and name it suggests
+ * (https://core.telegram.org/api/links#managed-bot-creation-request-links).
+ * The app appends "bot" to a suggested username that does not end in it.
+ * Returns null for any other link.
+ */
+function managedBotLink(url) {
+  const link = String(url);
+  let manager;
+  let username;
+  let args;
+  if (/^tg:/i.test(link)) {
+    const query = urlQuery(link.slice(3).replace(/^\/\//, ""));
+    if (query.path.length !== 1 || query.path[0] !== "newbot") return null;
+    args = new Map(query.args);
+    manager = args.get("manager");
+    username = args.get("username");
+  } else {
+    if (unparsableUrl(link)) return null;
+    const parts = urlParts(link);
+    const host = parts.host.toLowerCase().replace(/^www\./, "");
+    const query = urlQuery(parts.query);
+    if (
+      !["t.me", "telegram.me", "telegram.dog"].includes(host) ||
+      query.path[0] !== "newbot" ||
+      query.path.length > 3
+    ) {
+      return null;
+    }
+    args = new Map(query.args);
+    [, manager, username] = query.path;
+  }
+  if (!manager) return null;
+  return {
+    manager,
+    username:
+      username && !/bot$/i.test(username) ? `${username}bot` : username || null,
+    name: args.get("name") || null,
+  };
+}
+
 function readBody(request) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -1872,6 +1923,7 @@ export async function startTestServer({
   privacyMode = false,
   topicsEnabled = false,
   usersCreateTopics = false,
+  managesBots = false,
   chats: chatConfigs = [],
   publicChats = [],
   unimplemented: unimplementedMode = "error",
@@ -1975,6 +2027,7 @@ export async function startTestServer({
     privacy = false,
     topics = false,
     userTopics = false,
+    manages = false,
   }) {
     const id = Number(String(token).split(":")[0]);
     if (!Number.isSafeInteger(id) || !String(token).includes(":")) {
@@ -2026,6 +2079,21 @@ export async function startTestServer({
       topicsEnabled: topics === true,
       usersCreateTopics: userTopics === true,
       topicSidebar: false,
+      // Bot management mode, as BotFather or setMySettings sets it: people
+      // may create bots this one manages (createManagedBot).
+      managesBots: manages === true,
+      // What it says of itself (BOT_TEXTS), by language; its name for every
+      // other language is first_name.
+      texts: {
+        name: new Map(),
+        description: new Map(),
+        short_description: new Map(),
+      },
+      // Its menu button: for every user, and for those with one of their own.
+      menuButton: { type: "commands" },
+      userMenuButtons: new Map(),
+      // The rights it suggests when added as an administrator, by kind of chat.
+      defaultRights: { supergroup: null, channel: null },
       // Whether people may add the bot to groups.
       canJoinGroups: true,
       // The Telegram Login client secret BotFather shows for the bot.
@@ -2048,6 +2116,7 @@ export async function startTestServer({
     privacy: privacyMode,
     topics: topicsEnabled,
     userTopics: usersCreateTopics,
+    manages: managesBots,
   });
   // Join request queries awaiting answerChatJoinRequestQuery, by query id.
   const joinQueries = new Map();
@@ -2462,6 +2531,11 @@ export async function startTestServer({
         );
       }
     }
+    return JSON.stringify([type, chatId, userId, languageParam(p)]);
+  }
+
+  /** A language_code: empty or two lower-case letters (validate_bot_language_code). */
+  function languageParam(p) {
     const language = String(p.language_code ?? "");
     if (language !== "" && !/^[a-z]{2}$/.test(language)) {
       throw new TelegramError(
@@ -2469,7 +2543,130 @@ export async function startTestServer({
         "Bad Request: invalid language code specified",
       );
     }
-    return JSON.stringify([type, chatId, userId, language]);
+    return language;
+  }
+
+  /**
+   * setMyName, setMyDescription or setMyShortDescription: the text for one
+   * language, or for every language without its own. An empty text removes it.
+   * No source gives Telegram's answer to a text that is too long, or to
+   * removing the name every other language falls back to.
+   */
+  function setBotText(caller, field, p) {
+    const { method, max } = BOT_TEXTS[field];
+    const language = languageParam(p);
+    const text = String(p[field] ?? "");
+    if ([...text].length > max) {
+      throw unimplementedCase(`${method} longer than ${max} characters`);
+    }
+    if (field === "name" && language === "") {
+      if (text === "") throw unimplementedCase("setMyName without a name");
+      caller.first_name = text;
+    } else if (text === "") {
+      caller.texts[field].delete(language);
+    } else {
+      caller.texts[field].set(language, text);
+    }
+    return true;
+  }
+
+  /**
+   * The text people with that language see. UNVERIFIED: that a language
+   * without its own gets the text for every other language, rather than an
+   * empty one; the Bot API calls it the "current" one "for the given user
+   * language".
+   */
+  function botText(caller, field, p) {
+    const texts = caller.texts[field];
+    return {
+      [field]:
+        texts.get(languageParam(p)) ??
+        (field === "name" ? caller.first_name : (texts.get("") ?? "")),
+    };
+  }
+
+  /**
+   * A MenuButton, read as Client::get_bot_menu_button reads it and checked as
+   * TDLib checks it (BotMenuButton.cpp set_menu_button,
+   * LinkManager::check_link).
+   */
+  function menuButton(value) {
+    const button = jsonParam(value, "menu button");
+    if (button === undefined) return { type: "default" };
+    const refuse = (reason) => new TelegramError(400, `Bad Request: ${reason}`);
+    let text;
+    let url;
+    try {
+      if (!isObject(button)) throw new Error("MenuButton must be an Object");
+      const type = requiredString(button, "type");
+      if (type === "default" || type === "commands") return { type };
+      if (type !== "web_app") {
+        throw new Error("MenuButton has unsupported type");
+      }
+      text = requiredString(button, "text");
+      if (button.web_app === undefined) {
+        throw new Error(`Can't find field "web_app"`);
+      }
+      if (!isObject(button.web_app)) {
+        throw new Error(`Field "web_app" must be of type Object`);
+      }
+      url = requiredString(button.web_app, "url");
+    } catch (error) {
+      throw refuse(`can't parse menu button: ${error.message}`);
+    }
+    text = cleanInput(text);
+    if (text === "") throw refuse("menu button text must be non-empty");
+    // It takes HTTPS links alone, checked once the URL can be read.
+    const checked = checkLink(url);
+    const scheme = /^(tg|ton|tonsite):(\/\/)?/i.exec(url)?.[0] ?? "";
+    const invalid =
+      unparsableUrl(url.slice(scheme.length)) ??
+      (/^https:/i.test(url) ? checked.error : "Only HTTPS links are allowed");
+    if (invalid) {
+      throw refuse(`menu button Web App URL '${url}' is invalid: ${invalid}`);
+    }
+    return { type: "web_app", text, web_app: { url: checked.url } };
+  }
+
+  /** The user chat_id names for a menu button, or null for every user. */
+  function menuUser(p, caller) {
+    if (p.chat_id === undefined || p.chat_id === "") return null;
+    const id = userIdParam(p.chat_id, "chat_id");
+    if (!knowsUser(id, caller)) {
+      throw new TelegramError(400, "Bad Request: user not found");
+    }
+    return id;
+  }
+
+  /**
+   * The default administrator rights for supergroups or channels, read as
+   * Client::get_chat_administrator_rights reads them: rights such a chat does
+   * not have are dropped, and any right brings can_manage_chat
+   * (DialogParticipant.cpp AdministratorRights). None clears them all.
+   */
+  function defaultRights(value, type) {
+    const rights = jsonParam(value, "ChatAdministratorRights") ?? {};
+    const refuse = (reason) =>
+      new TelegramError(
+        400,
+        `Bad Request: can't parse ChatAdministratorRights: ${reason}`,
+      );
+    if (!isObject(rights)) {
+      throw refuse("ChatAdministratorRights must be an Object");
+    }
+    const wrong = nonBoolean(rights, ADMIN_RIGHTS);
+    if (wrong) throw refuse(`Field "${wrong}" must be of type Boolean`);
+    const chat = { type };
+    const kept = dropRightsChatLacks(
+      chat,
+      Object.fromEntries(
+        ADMIN_RIGHTS.map((right) => [right, rights[right] === true]),
+      ),
+    );
+    if (Object.values(kept).some(Boolean)) kept.can_manage_chat = true;
+    return Object.fromEntries(
+      chatAdminRights(chat).map((right) => [right, kept[right]]),
+    );
   }
 
   function chatObject(chat) {
@@ -2982,6 +3179,7 @@ export async function startTestServer({
       record.usersCreateTopics = on;
     });
     set("has_topic_sidebar", (on) => (record.topicSidebar = on));
+    set("can_manage_bots", (on) => (record.managesBots = on));
     appliedCheckpoint();
     waits.notify();
     return true;
@@ -3852,6 +4050,8 @@ export async function startTestServer({
         return queue(payload.chat.id, 8);
       case "business_connection":
         return queue(payload.user.id, 10);
+      case "managed_bot":
+        return queue(payload.user.id, 13);
       case "business_message":
       case "edited_business_message":
       case "deleted_business_messages":
@@ -4606,6 +4806,209 @@ export async function startTestServer({
     chat.members.set(target.id, next);
     const after = chatMemberObject(chat, target.id);
     return memberChanged(chat, target.id, current, actor).then(() => after);
+  }
+
+  /** A bot token as BotFather makes one: the bot's id and a new secret. */
+  function newToken(botId) {
+    return `${botId}:${randomBytes(26).toString("base64url")}`;
+  }
+
+  /**
+   * A person creates a bot that another bot manages, as their app does it
+   * (https://core.telegram.org/api/bots/managed-bots): from the manager's
+   * t.me/newbot link, from a request_managed_bot button it sent them, or with
+   * a name and username alone. They may change what the link or button
+   * suggests. The bot is theirs, and the manager gets managed_bot; for a
+   * button it then gets the managed_bot_created message too
+   * (https://core.telegram.org/bots/api#keyboardbuttonrequestmanagedbot). The
+   * refusals are bots.checkUsername's and bots.createBot's. UNVERIFIED: which
+   * comes first when several apply. Not modeled: how many bots a person may
+   * own (BOT_CREATE_LIMIT_EXCEEDED), and the other endings a Premium user's
+   * username may have.
+   */
+  async function createManagedBot(user, body) {
+    if (user.is_bot) {
+      throw new TelegramError(400, "Only a person can create a bot");
+    }
+    let manager = requireBot(body.manager_id || bot.id);
+    let suggested = {};
+    if (body.link != null) {
+      suggested = managedBotLink(body.link);
+      if (!suggested) {
+        throw new TelegramError(400, "The link is not a t.me/newbot link");
+      }
+      manager = [...bots.values()].find(
+        (record) =>
+          record.username.toLowerCase() === suggested.manager.toLowerCase(),
+      );
+      if (!manager) {
+        throw new TelegramError(
+          400,
+          `The link's manager @${suggested.manager} is no bot of this server`,
+        );
+      }
+    }
+    const chat = privateChatOf(user.id, manager.id);
+    if (body.message_id != null) {
+      const entry = chat?.messages.get(Number(body.message_id));
+      const requests = (!entry?.deleted && entry?.managedBotRequests) || [];
+      suggested =
+        body.request_id == null && requests.length === 1
+          ? requests[0]
+          : requests.find(({ id }) => id === Number(body.request_id));
+      if (!suggested) {
+        throw new TelegramError(
+          400,
+          requests.length > 1 && body.request_id == null
+            ? "The message has several request_managed_bot buttons: give request_id"
+            : "The message has no such request_managed_bot button",
+        );
+      }
+    }
+    if (!manager.managesBots) {
+      throw new TelegramError(400, "MANAGER_PERMISSION_MISSING");
+    }
+    const name = trimSpaces(String(body.name ?? suggested.name ?? ""));
+    if (name === "" || [...name].length > 64) {
+      throw new TelegramError(400, "NAME_INVALID");
+    }
+    const username = String(body.username ?? suggested.username ?? "").replace(
+      /^@/,
+      "",
+    );
+    if (username.length < 5 || !validUsername(username)) {
+      throw new TelegramError(400, "USERNAME_INVALID");
+    }
+    if (!/bot$/i.test(username)) {
+      throw new TelegramError(400, "USERNAME_SUFFIX_MISSING");
+    }
+    const taken = username.toLowerCase();
+    if (
+      publicByUsername.has(taken) ||
+      [...users.values()].some(
+        (other) =>
+          !other.deleted &&
+          String(other.username ?? "").toLowerCase() === taken,
+      )
+    ) {
+      throw new TelegramError(400, "USERNAME_OCCUPIED");
+    }
+    const record = addBot({
+      token: newToken(nextUserId++),
+      username,
+      firstName: name,
+      // "Privacy mode is enabled by default for all bots"
+      // (https://core.telegram.org/bots/features#privacy-mode).
+      privacy: true,
+    });
+    record.ownerId = user.id;
+    record.managerId = manager.id;
+    // Who besides the owner may use the bot, or null for everyone
+    // (setManagedBotAccessSettings).
+    record.allowedUsers = null;
+    const handed = [managedBotChanged(record)];
+    if (body.message_id != null) {
+      const message = addMessage(chat, user, {
+        managed_bot_created: { bot: userObject(record) },
+      });
+      handed.push(emit("message", message, pairRecipients(chat)));
+    }
+    await Promise.all(handed);
+    return { ...userObject(record), token: record.token };
+  }
+
+  /** Tells a bot's manager it was created or changed (ManagedBotUpdated). */
+  function managedBotChanged(record) {
+    const manager = [...bots.values()].find(
+      (candidate) => candidate.id === record.managerId,
+    );
+    waits.notify();
+    if (!manager) return Promise.resolve();
+    return emitTo(manager, "managed_bot", {
+      user: userObject(users.get(record.ownerId)),
+      bot: userObject(record),
+    });
+  }
+
+  /**
+   * The bot a manager's call names, checked as the Bot API server
+   * (check_user) and TDLib (UserManager::get_bot_data) check it. UNVERIFIED:
+   * BOT_INVALID, the one refusal bots.exportBotToken documents for a bot, for
+   * one that another bot or none manages.
+   */
+  function managedBot(p, caller) {
+    const id = userIdParam(p.user_id);
+    const record = [...bots.values()].find((candidate) => candidate.id === id);
+    if (record?.managerId === caller.id) return record;
+    if (!knowsUser(id, caller)) {
+      throw new TelegramError(400, "Bad Request: user not found");
+    }
+    const user = users.get(id);
+    throw new TelegramError(
+      400,
+      `Bad Request: ${user.deleted ? "user is deleted" : user.is_bot ? "BOT_INVALID" : "user is not a bot"}`,
+    );
+  }
+
+  /** added_user_ids, read as Client::get_user_ids reads it, at most 10. */
+  function addedUserIds(value) {
+    const refuse = (reason) => new TelegramError(400, `Bad Request: ${reason}`);
+    if (typeof value === "string") {
+      throw refuse("can't parse added_user_ids JSON object");
+    }
+    if (!Array.isArray(value)) {
+      throw refuse("expected an Array of user identifiers");
+    }
+    if (value.length > 10) throw refuse("too many user identifiers specified");
+    return value.map((id) => {
+      if (!["number", "string"].includes(typeof id)) {
+        throw refuse("user identifier must be a Number");
+      }
+      if (!/^-?\d+$/.test(String(id))) {
+        throw refuse("can't parse user identifier as a Number");
+      }
+      if (Number(id) <= 0) throw refuse("invalid user identifier specified");
+      return Number(id);
+    });
+  }
+
+  /**
+   * A bot gets a new token, from its manager (replaceManagedBotToken) or from
+   * its owner in BotFather. The old one stops working at once, as a deleted
+   * bot's does, and its webhook goes with it, while updates not confirmed yet
+   * wait for the new token: the Bot API server keeps a webhook by token and
+   * erases it once Telegram no longer accepts the token, but keeps the queue
+   * by bot (Client.cpp on_closed, ClientManager.cpp). The manager gets
+   * managed_bot. UNVERIFIED: that it also does when it replaced the token
+   * itself.
+   */
+  async function replaceToken(record) {
+    if (record.token === botToken) {
+      throw new TelegramError(400, "the first bot's token can't be replaced");
+    }
+    bots.delete(record.token);
+    record.token = newToken(record.id);
+    bots.set(record.token, record);
+    closeAttempts(record, "cancelled");
+    record.webhook = null;
+    record.subscription = null;
+    wakePollers(record);
+    await managedBotChanged(record);
+  }
+
+  /**
+   * Refuses what a person does in their private chat with a bot whose access
+   * settings leave them out: "only selected users can access the bot", and its
+   * owner always. UNVERIFIED: what Telegram's app tells them.
+   */
+  function requireAccess(record, user) {
+    if (
+      record.allowedUsers &&
+      record.ownerId !== user.id &&
+      !record.allowedUsers.includes(user.id)
+    ) {
+      throw new TelegramError(403, "The bot's access is restricted");
+    }
   }
 
   /**
@@ -5501,8 +5904,72 @@ export async function startTestServer({
       has_topics_enabled: caller.topicsEnabled,
       has_topic_sidebar: caller.topicSidebar,
       allows_users_to_create_topics: caller.usersCreateTopics,
+      can_manage_bots: caller.managesBots,
     }),
     setMySettings: (p, caller) => changeSettings(caller, p),
+    setMyName: (p, caller) => setBotText(caller, "name", p),
+    getMyName: (p, caller) => botText(caller, "name", p),
+    setMyDescription: (p, caller) => setBotText(caller, "description", p),
+    getMyDescription: (p, caller) => botText(caller, "description", p),
+    setMyShortDescription: (p, caller) =>
+      setBotText(caller, "short_description", p),
+    getMyShortDescription: (p, caller) =>
+      botText(caller, "short_description", p),
+    setChatMenuButton: (p, caller) => {
+      const button = menuButton(p.menu_button);
+      const userId = menuUser(p, caller);
+      // The default type takes a user's own button away, and does nothing to
+      // the button for every user (https://core.telegram.org/api/bots/menu).
+      if (userId !== null) caller.userMenuButtons.set(userId, button);
+      else if (button.type !== "default") caller.menuButton = button;
+      return true;
+    },
+    getChatMenuButton: (p, caller) => {
+      const userId = menuUser(p, caller);
+      return userId === null
+        ? caller.menuButton
+        : (caller.userMenuButtons.get(userId) ?? { type: "default" });
+    },
+    setMyDefaultAdministratorRights: (p, caller) => {
+      const type = isTrue(p.for_channels) ? "channel" : "supergroup";
+      caller.defaultRights[type] = defaultRights(p.rights, type);
+      return true;
+    },
+    getMyDefaultAdministratorRights: (p, caller) => {
+      const type = isTrue(p.for_channels) ? "channel" : "supergroup";
+      return caller.defaultRights[type] ?? defaultRights(undefined, type);
+    },
+    getManagedBotToken: (p, caller) => managedBot(p, caller).token,
+    replaceManagedBotToken: async (p, caller) => {
+      const record = managedBot(p, caller);
+      await replaceToken(record);
+      return record.token;
+    },
+    getManagedBotAccessSettings: (p, caller) => {
+      const { allowedUsers } = managedBot(p, caller);
+      return {
+        is_access_restricted: allowedUsers !== null,
+        ...(allowedUsers?.length
+          ? { added_users: allowedUsers.map((id) => userObject(users.get(id))) }
+          : {}),
+      };
+    },
+    setManagedBotAccessSettings: (p, caller) => {
+      userIdParam(p.user_id);
+      const restricted = isTrue(p.is_access_restricted);
+      const added =
+        restricted && ![undefined, ""].includes(p.added_user_ids)
+          ? addedUserIds(p.added_user_ids)
+          : [];
+      const record = managedBot(p, caller);
+      for (const id of added) {
+        if (!knowsUser(id, caller)) {
+          throw new TelegramError(400, "Bad Request: user not found");
+        }
+      }
+      record.allowedUsers = restricted ? [...new Set(added)] : null;
+      return true;
+    },
     setWebhook: (p, caller) =>
       changeWebhook(caller, p, p.url == null ? "" : String(p.url)),
     deleteWebhook: (p, caller) => changeWebhook(caller, p, ""),
@@ -6994,6 +7461,30 @@ export async function startTestServer({
   }
 
   /**
+   * The request_managed_bot buttons of a reply keyboard, read as
+   * Client::get_keyboard_button_type reads them.
+   */
+  function managedBotRequests(markup) {
+    return (markup?.keyboard ?? [])
+      .flat()
+      .filter((button) => isObject(button?.request_managed_bot))
+      .map(({ request_managed_bot: request }) => {
+        try {
+          return {
+            id: Number(requiredLong(request, "request_id")),
+            name: request.suggested_name || null,
+            username: request.suggested_username || null,
+          };
+        } catch (error) {
+          throw new TelegramError(
+            400,
+            `Bad Request: can't parse KeyboardButton: ${error.message}`,
+          );
+        }
+      });
+  }
+
+  /**
    * callback_data is 1-64 bytes (https://core.telegram.org/bots/api#inlinekeyboardbutton).
    * Telegram's servers, not the Bot API server, refuse longer data, so this
    * comes after the chat and message checks, as the message is stored.
@@ -7034,10 +7525,23 @@ export async function startTestServer({
     // inline rows are read even when a reply keyboard wins.
     const inline = inlineMarkup(p.reply_markup);
     const keyboard = isReplyKeyboard(p.reply_markup);
+    const requests = keyboard ? managedBotRequests(p.reply_markup) : [];
     const markup = keyboard ? undefined : inline;
     const ephemeral = p.ephemeral_message_parameters;
     const chat = botChat(p.chat_id, caller, { send: true });
     requireCanSend(chat, caller, what);
+    if (requests.length > 0) {
+      if (chat.type !== "private") {
+        throw new TelegramError(
+          400,
+          "Bad Request: managed bots can be requested in private chats only",
+        );
+      }
+      // Only for a bot that manages others; no source gives Telegram's refusal.
+      if (!caller.managesBots) {
+        throw unimplementedCase("request_managed_bot without can_manage_bots");
+      }
+    }
     requireTopic(chat, topicParam(p));
     // Checking the topic loads it into the bot's TDLib (Client.cpp
     // check_message_topic, getForumTopic), which then knows it.
@@ -7074,7 +7578,11 @@ export async function startTestServer({
       };
       if (receiver) return addEphemeralMessage(chat, caller, receiver, content);
       const message = addMessage(chat, caller, content);
-      if (keyboard) chat.messages.get(message.message_id).replyKeyboard = true;
+      if (keyboard) {
+        const entry = chat.messages.get(message.message_id);
+        entry.replyKeyboard = true;
+        if (requests.length > 0) entry.managedBotRequests = requests;
+      }
       return message;
     });
     return Array.isArray(body) ? sent : sent[0];
@@ -10746,6 +11254,7 @@ export async function startTestServer({
             privacy: body.privacy_mode === true,
             topics: body.has_topics_enabled === true,
             userTopics: body.allows_users_to_create_topics === true,
+            manages: body.can_manage_bots === true,
           }),
         );
       } catch (error) {
@@ -10757,7 +11266,15 @@ export async function startTestServer({
         ...userObject(record),
         webhook: record.webhook ? { url: record.webhook.url } : null,
         login_client_secret: record.loginClientSecret,
+        ...(record.managerId
+          ? { owner_id: record.ownerId, manager_id: record.managerId }
+          : {}),
       }));
+    }
+    if (resource === "bots" && id && sub === "token" && method === "POST") {
+      const record = requireBot(id);
+      await replaceToken(record);
+      return { token: record.token };
     }
     if (resource === "bots" && id && !sub && method === "DELETE") {
       return deleteBot(requireBot(id));
@@ -11144,11 +11661,15 @@ export async function startTestServer({
         return draftView(shownDraft(chat, thread));
       if (method === "POST" && subId === "stop") return stopDraft(chat, thread);
     }
+    if (resource === "users" && id && sub === "bots" && method === "POST") {
+      return createManagedBot(requireUser(id), body);
+    }
     if (resource === "users" && id && sub === "topics") {
       const user = requireUser(id);
       const record = requireBot(
         (method === "GET" ? query.bot_id : body.bot_id) || bot.id,
       );
+      if (method !== "GET") requireAccess(record, user);
       return directTopicControl(user, record, method, subId, parts[4], body);
     }
     if (resource === "users" && id && sub === "dm") {
@@ -11161,6 +11682,7 @@ export async function startTestServer({
           ? bot
           : (deletedBots.get(Number(botParam)) ?? requireBot(botParam));
       const existing = privateChatOf(id, chatBot.id);
+      if (method === "POST") requireAccess(chatBot, requireUser(id));
       if (method === "GET" && !subId && isDmLogQuery(query)) {
         const user = requireUser(id);
         // Without bot_id, the log reads the user's one private chat: the
@@ -11630,6 +12152,7 @@ export async function startTestServer({
       );
     if (!record) return { url };
     if (link.kind === "start") {
+      requireAccess(record, user);
       const text = link.parameter ? `/start ${link.parameter}` : "/start";
       const { message_id: messageId } = await post(
         messageChat(user.id, record.id),
@@ -13619,6 +14142,7 @@ ${buttons}
       privacyMode: privacy,
       topicsEnabled: topics,
       usersCreateTopics: userTopics,
+      managesBots: manages,
     } = {}) =>
       act("POST", "bots", {
         token,
@@ -13631,8 +14155,23 @@ ${buttons}
         privacy_mode: privacy === true,
         has_topics_enabled: topics === true,
         allows_users_to_create_topics: userTopics === true,
+        can_manage_bots: manages === true,
       }),
     deleteBot: (botId) => act("DELETE", `bots/${botId}`),
+    createManagedBot: (
+      userId,
+      { managerId, name: botName, username, link, messageId, requestId } = {},
+    ) =>
+      act("POST", `users/${userId}/bots`, {
+        ...(managerId != null ? { manager_id: managerId } : {}),
+        ...(botName !== undefined ? { name: botName } : {}),
+        ...(username !== undefined ? { username } : {}),
+        ...(link !== undefined ? { link } : {}),
+        ...(messageId != null ? { message_id: messageId } : {}),
+        ...(requestId != null ? { request_id: requestId } : {}),
+      }),
+    replaceBotToken: async (botId) =>
+      (await act("POST", `bots/${botId}/token`)).token,
     createChat: async ({
       title,
       type,

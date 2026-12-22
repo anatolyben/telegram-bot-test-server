@@ -182,9 +182,9 @@ describe("Bot API basics", () => {
   it("answers true when asked to only for methods Telegram answers with True", async () => {
     const { api } = await setup({ unimplemented: "ok" });
     expect(
-      await api("setMyDescription", { description: "Hello" }),
+      await api("removeMyProfilePhoto"),
     ).toMatchObject({ ok: true, result: true });
-    for (const method of ["sendInvoice", "getMyName", "sendMesage"]) {
+    for (const method of ["sendInvoice", "getMyStarBalance", "sendMesage"]) {
       expect(await api(method, { chat_id: GROUP })).toMatchObject({
         status: 404,
         description: "Not Found: method not found",
