@@ -37,6 +37,9 @@ The full reference of the local test server. The [README](../README.md) has the 
   [Telegram Login](../README.md#telegram-login) client secret.
 - `privacyMode` (default `false`): the first bot runs in privacy mode
   ([More than one bot](../README.md#more-than-one-bot)).
+- `topicsEnabled` (default `false`): the first bot runs in threaded mode: its private chats have
+  [topics](telegram-behavior.md#topics-in-private-chats). `usersCreateTopics` (default `false`):
+  users may create, rename and delete them. `setMySettings` changes both.
 - `unimplemented` (default `"error"`): Telegram's 404 for an unsupported method, or `"ok"`: `true`
   for one that returns True ([Supported Bot API methods](#supported-bot-api-methods)).
 - `floodControl` (default `false`): hold or refuse sends over Telegram's published limits
@@ -110,7 +113,8 @@ action resolves once the update it causes has been handed to the bot
     checked as Telegram checks a user's. Types Telegram finds by itself are ignored, except
     `phone_number` and `bank_card_number`, which this server does not find. A `text_link` URL is
     kept as Telegram rewrites it, so `https://example.com` comes back as `https://example.com/`.
-  - `replyTo`: the `message_id` it replies to. `threadId`: a forum topic.
+  - `replyTo`: the `message_id` it replies to. `threadId`: a topic; by default, that of the
+    message it replies to.
   - `forwardFrom`: where a forward comes from: `{ userId }`, `{ senderName }` (a hidden user),
     `{ chatId, messageId? }` (a channel post) or `{ chatId }` of a supergroup (a post made on its
     behalf), with `authorSignature?` for a channel or supergroup.
@@ -186,7 +190,7 @@ Each bot has its own private chat with a user. These actions take `{ botId }` to
 the first bot is the default.
 
 - `sendDirectMessage(userId, message, { botId })`: the user messages the bot privately; returns
-  the `message_id`. `message` is text, or anything `post` takes but `threadId` and `sendAs`: a
+  the `message_id`. `message` is text, or anything `post` takes but `sendAs`: a
   photo, other media with a caption, a reply to one of the bot's messages, a forward, a poll, a
   contact, a location or an earlier file. Empty text fails with `MESSAGE_EMPTY`.
 - `voteDirect(userId, messageId, optionIds, { botId })`: the user votes in a poll the bot sent to
@@ -194,11 +198,19 @@ the first bot is the default.
 - `deleteDirectMessage(userId, messageId, { botId })`: the user deletes any message of their
   private chat with the bot, for both sides, but a dice less than a day old. The bot gets no
   update. Returns `{ message_id, deleted }`.
-- `getDraft(userId, { botId })`: the draft the bot shows in the private chat (`sendMessageDraft`,
-  `sendRichMessageDraft`), or `null` once it is gone: `{ draft_id, text?, entities?, rich_message?,
-  can_stop, keep_on_stop, stopped }`.
-- `stopDraft(userId, { botId })`: the user presses the draft's Stop button, and the bot gets
-  `stopped_message_generation`. Returns `{ draft_id }`; fails when no draft with `can_stop` is
+- `createDirectTopic(userId, { name, botId })`: the user creates a topic, and the bot gets its
+  service message; returns its `message_thread_id`. Without a `name` it is a topic the user's app
+  opened, which the bot is to name (`is_name_implicit`). `renameDirectTopic(userId, threadId, name,
+  { botId })` renames one, and `deleteDirectTopic(userId, threadId, { botId })` deletes it with its
+  messages, of which the bot gets no update. They fail with `BOT_FORUM_CREATE_FORBIDDEN` when the
+  bot does not let users create topics
+  ([Topics in private chats](telegram-behavior.md#topics-in-private-chats)).
+- `getDraft(userId, { botId, threadId })`: the draft the bot shows in the private chat
+  (`sendMessageDraft`, `sendRichMessageDraft`), or `null` once it is gone: `{ draft_id, text?,
+  entities?, rich_message?, can_stop, keep_on_stop, stopped }`. Each topic has its own, with its
+  `message_thread_id`; without `threadId` it is the one outside every topic.
+- `stopDraft(userId, { botId, threadId })`: the user presses the draft's Stop button, and the bot
+  gets `stopped_message_generation`. Returns `{ draft_id }`; fails when no draft with `can_stop` is
   shown ([Drafts](telegram-behavior.md#drafts)).
 - `getDirectMessages(userId, { botId })`: an array of the messages in the private chat between the
   user and the bot, newest first.
@@ -233,8 +245,10 @@ the first bot is the default.
 **Bots and chats**
 
 - `addBot({ token, username, firstName, loginClientSecret, supportsJoinRequestQueries,
-  privacyMode })`: another bot, with its own webhook or update queue; it is in no chat yet.
-  `privacyMode` (default `false`) runs it in privacy mode. Returns the bot's user, with its `id`.
+  privacyMode, topicsEnabled, usersCreateTopics })`: another bot, with its own webhook or update
+  queue; it is in no chat yet. `privacyMode` (default `false`) runs it in privacy mode, and
+  `topicsEnabled` and `usersCreateTopics` (default `false`) are as the first bot's options. Returns
+  the bot's user, with its `id`.
 - `deleteBot(botId)`: a bot `addBot` added is deleted. Its token gets 401 `Unauthorized` from then
   on, and a waiting `getUpdates` answers at once with what is pending. It leaves every chat it is
   in, as with `leaveChat`, and is `left` there; Telegram does not document what a deleted bot's
@@ -491,16 +505,23 @@ Each route takes `bot_id`, the bot whose private chat with the user it acts in: 
 the query of a `GET`. The first bot is the default.
 
 - `POST users/:id/dm`: the user sends the bot a direct message, with the same body as
-  `POST chats/:id/messages` without `user_id`, `message_thread_id` and `send_as`: `{ text }`,
+  `POST chats/:id/messages` without `user_id` and `send_as`: `{ text }`,
   `{ photo_base64, caption? }`, `{ media, caption? }`, `reply_to`, `forward_from`, `poll`,
-  `contact`, `location`, `file_id`, `entities` or `caption_entities`, and `bot_id?`.
+  `contact`, `location`, `file_id`, `entities` or `caption_entities`, `message_thread_id?` and
+  `bot_id?`.
 - `POST users/:id/dm/:messageId/vote`: the user `{ option_ids, bot_id? }` votes in a poll the bot
   sent privately.
 - `POST users/:id/dm/:messageId/delete`: the user `{ bot_id? }` deletes a message of the private
   chat, as `deleteDirectMessage` does.
-- `GET users/:id/draft?bot_id=`: the draft the bot shows, or `null`, as `getDraft` returns it.
-- `POST users/:id/draft/stop`: the user `{ bot_id? }` presses its Stop button, as `stopDraft`
-  does.
+- `POST users/:id/topics`: the user creates a topic `{ name?, bot_id? }`; returns
+  `{ message_thread_id, name }`.
+- `POST users/:id/topics/:threadId/edit` and `.../delete`: the user renames `{ name, bot_id? }` or
+  deletes `{ bot_id? }` a topic.
+- `GET users/:id/topics?bot_id=`: the private chat's topics.
+- `GET users/:id/draft?bot_id=&message_thread_id=`: the draft the bot shows, or `null`, as
+  `getDraft` returns it.
+- `POST users/:id/draft/stop`: the user `{ bot_id?, message_thread_id? }` presses its Stop button,
+  as `stopDraft` does.
 - `GET users/:id/dm?bot_id=`: an array of the private chat's messages, newest first.
 - `GET users/:id/dm?since=&include_deleted=&epoch=&bot_id=`: with any of the first three, the
   user's private chat with `bot_id` as a message log, like `GET chats/:id/messages?since=`, each
@@ -513,7 +534,7 @@ the query of a `GET`. The first bot is the default.
 - `GET webhook`: the first bot's registered webhook.
 - `POST bots`: add a bot
   `{ token, username, first_name?, login_client_secret?, supports_join_request_queries?,
-  privacy_mode? }`; it is in no chat yet.
+  privacy_mode?, has_topics_enabled?, allows_users_to_create_topics? }`; it is in no chat yet.
 - `GET bots`: every bot, with its webhook URL and `login_client_secret`.
 - `DELETE bots/:id`: delete a bot added with `POST bots`, as `deleteBot` does; returns
   `{ deleted: true }`.
@@ -620,7 +641,7 @@ restore while the server is busy answers 409, and an unknown handle 404.
 These read or change the server's state:
 
 - **Updates and the bot:** `getMe`, `getUpdates`, `setWebhook`, `deleteWebhook`, `getWebhookInfo`,
-  `setMyCommands`, `deleteMyCommands`, `getMyCommands`.
+  `setMyCommands`, `deleteMyCommands`, `getMyCommands`, `setMySettings`.
 - **Chats and members:** `getChat`, `getChatMember`, `getChatAdministrators`, `getChatMemberCount`,
   `getUserProfilePhotos`, `leaveChat`, `restrictChatMember`, `banChatMember`, `unbanChatMember`,
   `promoteChatMember`, `setChatAdministratorCustomTitle`, `setChatPermissions`, `setChatTitle`,
@@ -640,10 +661,10 @@ These read or change the server's state:
   `editEphemeralMessageMedia`, `editEphemeralMessageReplyMarkup`, `deleteEphemeralMessage`.
 - **Pins, reactions and buttons:** `pinChatMessage`, `unpinChatMessage`, `unpinAllChatMessages`,
   `setMessageReaction`, `deleteMessageReaction`, `answerCallbackQuery`.
-- **Forum topics:** `editForumTopic`, `closeForumTopic`, `reopenForumTopic`, `deleteForumTopic`,
-  `unpinAllForumTopicMessages`, `editGeneralForumTopic`, `closeGeneralForumTopic`,
-  `reopenGeneralForumTopic`, `hideGeneralForumTopic`, `unhideGeneralForumTopic`,
-  `unpinAllGeneralForumTopicMessages`.
+- **Topics:** `createForumTopic`, `editForumTopic`, `closeForumTopic`, `reopenForumTopic`,
+  `deleteForumTopic`, `unpinAllForumTopicMessages`, `editGeneralForumTopic`,
+  `closeGeneralForumTopic`, `reopenGeneralForumTopic`, `hideGeneralForumTopic`,
+  `unhideGeneralForumTopic`, `unpinAllGeneralForumTopicMessages`.
 - **Business:** `getBusinessConnection`, and `sendMessage`, `sendRichMessage`, `editMessageText` and
   `editMessageReplyMarkup` with `business_connection_id`.
 
@@ -651,8 +672,10 @@ These are not modeled: `setMyDescription`, `setMyShortDescription`, `setChatMenu
 `setMyDefaultAdministratorRights`.
 
 They, any other method not listed, `editMessageCaption` and `editMessageMedia` with
-`business_connection_id`, `editForumTopic` with a custom emoji icon, and the forum topic and rich
-message calls no source gives Telegram's answer to ([Forum topics][behavior-topics],
+`business_connection_id`, `createForumTopic` and `editForumTopic` with a custom emoji icon,
+`setMySettings` with a setting not modeled ([The bot's
+settings](telegram-behavior.md#the-bots-settings)), and the topic and rich message calls no source
+gives Telegram's answer to ([Forum topics][behavior-topics],
 [Rich messages](telegram-behavior.md#rich-messages)) get Telegram's answer to a
 method it does not know: 404 `Not Found: method not found`, so a test cannot pass against behavior
 the server does not have.

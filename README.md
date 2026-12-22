@@ -29,6 +29,7 @@ Develop and test your bot offline: no Telegram account, no phone number, no real
 - **Buttons**: inline keyboards, button presses, URL buttons and `/start` links.
 - **Rich messages**: Markdown and HTML with headings, tables, lists and formulas, checked against
   Telegram's limits, and the drafts a bot streams while it writes an answer.
+- **Topics**: in forum groups and in a bot's private chats, made by the bot or by people.
 - **Delivery**: webhooks and `getUpdates` polling, several bots in one group, and what each bot was
   sent.
 - **Time**: a clock your test controls, which your app can follow too.
@@ -963,13 +964,23 @@ await server.post(forum, OWNER, { text: "How do I start?", threadId: topic });
   const botsId = bot_message_ids[BOT_ID];
   ```
 - **Forums.** `createTopic` and `renameTopic` create and rename topics with Telegram's service
-  message, and `post` takes a `threadId`. A send to a thread that is not a topic fails with
-  `message thread not found`. Bots close, reopen, rename and delete topics, and close, reopen,
-  hide, unhide and rename the General topic, with Telegram's rights, errors and service messages.
-  A call without the right on a topic the bot never sent to gets 404, as no source gives
-  Telegram's answer.
+  message, and `post` takes a `threadId`. A send to a thread that is not a topic fails with `message
+  thread not found`. Bots create, close, reopen, rename and delete topics, and close, reopen, hide,
+  unhide and rename the General topic, with Telegram's rights, errors and service messages. A call
+  without the right on a topic the bot never sent to gets 404, as no source gives Telegram's answer.
   A closed topic refuses messages, with `TOPIC_CLOSED`, from everyone but administrators with
   `can_manage_topics` and the topic's creator. Details under [Forum topics][behavior-topics].
+- **Topics in private chats.** With `topicsEnabled`, or once the bot turns them on with
+  `setMySettings`, each private chat with the bot has topics of its own. The bot creates, renames
+  and deletes them. With `usersCreateTopics` so do people, and one made without a name reaches the
+  bot as the topic their app opened for a new chat (`is_name_implicit`):
+
+  ```js
+  const topic = await server.createDirectTopic(USER);
+  await server.sendDirectMessage(USER, { text: "Plan my trip", threadId: topic });
+  ```
+
+  Details under [Topics in private chats][behavior-private-topics].
 
 ### Failures, flood control and time
 
@@ -1758,6 +1769,7 @@ MIT
 [behavior-delivery]: https://github.com/anatolyben/telegram-bot-test-server/blob/main/docs/telegram-behavior.md#update-delivery
 [behavior-privacy]: https://github.com/anatolyben/telegram-bot-test-server/blob/main/docs/telegram-behavior.md#privacy-mode
 [behavior-topics]: https://github.com/anatolyben/telegram-bot-test-server/blob/main/docs/telegram-behavior.md#forum-topics
+[behavior-private-topics]: https://github.com/anatolyben/telegram-bot-test-server/blob/main/docs/telegram-behavior.md#topics-in-private-chats
 [behavior-upgrade]: https://github.com/anatolyben/telegram-bot-test-server/blob/main/docs/telegram-behavior.md#basic-groups-and-the-upgrade
 [behavior]: https://github.com/anatolyben/telegram-bot-test-server/blob/main/docs/telegram-behavior.md
 [owner-docs]: https://github.com/anatolyben/telegram-bot-test-server/blob/main/docs/owner-accounts.md

@@ -830,9 +830,10 @@ export function startViewer({ render, interact, views, source, root }) {
           items,
           [
             ...render.streamEntries(list, ctx, { empty }),
-            ...(slot.attached && page?.draft
-              ? [{ key: "draft", html: render.renderDraft(page.draft, ctx) }]
-              : []),
+            ...(slot.attached ? (page?.drafts ?? []) : []).map((draft) => ({
+              key: `draft-${draft.message_thread_id ?? "general"}`,
+              html: render.renderDraft(draft, ctx),
+            })),
           ],
           scrollMode,
         );

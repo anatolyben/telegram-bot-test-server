@@ -27,7 +27,8 @@ byte identical.
   [people changing the chat](#people-changing-the-chat),
   [adding the bot through a link](#adding-the-bot-through-a-link),
   [service messages about the bot itself](#service-messages-about-the-bot-itself),
-  [forum topics](#forum-topics), [business connections](#business-connections),
+  [forum topics](#forum-topics), [topics in private chats](#topics-in-private-chats),
+  [the bot's settings](#the-bots-settings), [business connections](#business-connections),
   [command menus](#command-menus)
 - [Messages](#messages): [what members send](#what-members-send),
   [posts on behalf of a chat](#posts-on-behalf-of-a-chat), [entities](#entities),
@@ -373,6 +374,17 @@ message while that is not deleted. The Bot API server adds that reply itself (Cl
 `get_implicit_reply_to_message_id`). This covers a bot's send to a topic without an explicit reply
 too ([Replies and quotes](#replies-and-quotes)).
 
+A message that answers another and names no topic goes to the topic of the message it answers: as
+[forums][forum-docs] say, a topic named beside the answered message only stands in for one that is
+deleted meanwhile.
+
+`createForumTopic` needs `can_manage_topics` (`not enough rights to create a topic`). A bot without
+it, in a forum whose permissions let every member create topics, is reported as unimplemented: TDLib
+passes the call on, while the Bot API docs ask for an administrator. The bot gets the
+`forum_topic_created` message of its own topic too. An icon color above `0xFFFFFF` fails with
+`invalid icon color specified`, and any other that is not one of the six the docs list is reported
+as unimplemented. Unverified: the color of a topic made without one, here `0x6FB9F0`.
+
 Bots close, reopen, rename and delete topics, and close, reopen, rename, hide and unhide the General
 topic, as the Bot API server passes these methods to TDLib's `ForumTopicManager`. A chat that is no
 forum fails with `the chat is not a forum`, and a `message_thread_id` of 0 or less with
@@ -411,8 +423,48 @@ reported as unimplemented.
 `unpinAllForumTopicMessages` and `unpinAllGeneralForumTopicMessages` unpin a topic's messages with
 the pinning right; a chat with no topics fails with `chat doesn't have topics`.
 
-Not modeled: a custom emoji topic icon. `editForumTopic` with one gets the answer to a method this
-server lacks.
+Not modeled: a custom emoji topic icon. `createForumTopic` and `editForumTopic` with one get the
+answer to a method this server lacks.
+
+### Topics in private chats
+
+A bot in threaded mode has topics in its private chats ([bot forums][forum-docs]). BotFather or
+`setMySettings` turns the mode on (`has_topics_enabled`), as the `topicsEnabled` option does. Each
+user's private chat with each bot has its own topics. Their messages carry `message_thread_id` and
+`is_topic_message`, but the chat has no `is_forum`, and they do not reply to the topic's creation
+message, which the Bot API server adds only in supergroups (Client.cpp
+`get_implicit_reply_to_message_id`). Messages in no topic are always possible, for the bot and, as
+"the API always allows users to send topic-less messages", for the user.
+
+The bot creates, renames and deletes topics, needing no right; the errors are those of
+[forum topics](#forum-topics), and a send to a `message_thread_id` that is no topic, or any while
+the mode is off, fails with `message thread not found`. Topics of private chats can't be closed, nor
+the General one hidden (`the chat is not a supergroup forum`, TDLib `ForumTopicManager::is_forum`).
+No source gives Telegram's answer to `editGeneralForumTopic` and `unpinAllGeneralForumTopicMessages`
+in a private chat, which are reported as unimplemented.
+
+With `allows_users_to_create_topics` (`usersCreateTopics`) users create, rename and delete topics
+too; else they get `BOT_FORUM_CREATE_FORBIDDEN`. When a user writes outside every topic, their app
+first creates one, whose name "likely needs to be changed by the bot": `createDirectTopic` without a
+`name` is that, and the bot gets `is_name_implicit`. Unverified: such a topic's name until then,
+here "New Chat" as Telegram Desktop calls it. Deleting a topic deletes its messages, and the bot
+gets no update.
+
+Unverified: what becomes of a chat's topics when the mode is turned off; here they are back when it
+is on again. The first message a new account sends or gets has the id 1, which is the General
+topic's; so that it is no topic's, a topic made first of all takes the id 2 here.
+
+### The bot's settings
+
+`setMySettings` changes `has_topics_enabled`, `allows_users_to_create_topics`, `has_topic_sidebar`,
+`can_read_all_group_messages` ([privacy mode](#privacy-mode)), `supports_join_request_queries` and
+`can_join_groups`, and `getMe` shows each. With `can_join_groups` false nobody can add the bot to a
+group ([`BOT_GROUPS_BLOCKED`](https://core.telegram.org/method/channels.inviteToChannel)); it stays
+in those it is in. `inline_feedback_share_denominator` must be 0, 1, 10, 100 or 1000
+(`invalid share denominator specified`), and `callback_query_mode` one of the documented ones
+(`unsupported callback query mode specified`). This server does not model the other settings, so one
+passes when it asks for what the server does anyway, such as `supports_guest_queries` false. Else
+the call changes nothing and is reported as unimplemented.
 
 ### Business connections
 
@@ -1017,17 +1069,20 @@ shows it only in the quote (TDLib `RepliedMessageInfo`), which this server leave
 
 `sendMessageDraft` and `sendRichMessageDraft` show the user a message the bot is still writing. It
 is no message: it takes no `message_id` and reaches no message log. It stays for 30 seconds from its
-last change on the server's clock, or until the bot sends a message to the chat. `getDraft` reads
-it. An empty text shows "Thinking…", and only a draft may have a `thinking` block. A draft takes
-files Telegram already has (`new files can't be uploaded using the method`). Outside a private chat
-it fails with [`TEXTDRAFT_PEER_INVALID`](https://core.telegram.org/method/messages.setTyping).
+last change on the server's clock, or until the bot sends a message to the chat. Each
+[topic](#topics-in-private-chats) has a draft of its own, which only a message in that topic
+replaces ([live drafts](https://core.telegram.org/bots/ai)). A draft in a topic that does not exist
+is reported as unimplemented, as Telegram alone checks it. `getDraft` reads the draft. An empty text
+shows "Thinking…", and only a draft may have a `thinking` block. A draft takes files Telegram
+already has (`new files can't be uploaded using the method`). Outside a private chat it fails with
+[`TEXTDRAFT_PEER_INVALID`](https://core.telegram.org/method/messages.setTyping).
 
 With `can_stop` the user has a Stop button, which `stopDraft` presses. The bot gets
-[`stopped_message_generation`](https://core.telegram.org/bots/api#messagegenerationstopped), and the
-draft goes, or stays for the rest of its time with `keep_on_stop`. Unverified: what Telegram does
-with later changes to a stopped draft; here the bot is answered `true` and the user sees none of
-them. The answer to a `draft_id` of 0, which must not be 0, is not documented, so it gets the 404
-above.
+[`stopped_message_generation`](https://core.telegram.org/bots/api#messagegenerationstopped), with
+the draft's `message_thread_id` if it was in a topic, and the draft goes, or stays for the rest of
+its time with `keep_on_stop`. Unverified: what Telegram does with later changes to a stopped draft;
+here the bot is answered `true` and the user sees none of them. The answer to a `draft_id` of 0,
+which must not be 0, is not documented, so it gets the 404 above.
 
 ## Requests and updates
 
