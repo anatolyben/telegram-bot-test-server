@@ -1060,9 +1060,13 @@ see [ReplyParameters](https://core.telegram.org/bots/api#replyparameters).
 
 ### Link previews
 
-A text message carries `link_preview_options` when the options sent or edited with it differ from
-the defaults, kept as Telegram keeps them: `is_disabled` only when the text has a link, and
-`prefer_small_media` or `prefer_large_media` only with a `url`. No link previews are generated.
+A bot's text message carries `link_preview_options` with the `url` its preview is for: the one the
+bot gave, or else the text's first link, also when that page has no preview. The URL comes back as
+Telegram rewrites it (`example.com/a` as `http://example.com/a`). A bare domain, such as
+`example.com`, and a `tg://` link get none. The other options are kept as Telegram keeps them:
+`is_disabled` only when the text has a link, and `prefer_small_media` or `prefer_large_media` only
+with a `url` the bot gave. No link previews are generated. Not modeled: the `url` a bot also sees on
+a person's message whose link Telegram's app gave a preview.
 
 ### Uploaded documents
 

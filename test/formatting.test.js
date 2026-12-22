@@ -960,7 +960,7 @@ describe("bot sends", () => {
     });
   });
 
-  it("shows link preview options that differ from the defaults", async () => {
+  it("shows the URL of a bot's link preview, and the options that differ from the defaults", async () => {
     const { api } = await setup();
     const send = (text, options) =>
       api("sendMessage", {
@@ -983,11 +983,33 @@ describe("bot sends", () => {
       prefer_large_media: true,
       show_above_text: true,
     });
-    for (const unchanged of [
-      await send("no link here", { is_disabled: true }),
-      await send("see https://example.com/c", { prefer_small_media: true }),
+    // What Telegram answered, recorded by test/live.test.js's calls.
+    for (const [text, options, shown] of [
+      ["no link here", { is_disabled: true }, undefined],
+      ["no link here", undefined, undefined],
+      ["example.com", undefined, undefined],
+      ["tg://resolve?domain=telegram", undefined, undefined],
+      ["example.com/a", undefined, { url: "http://example.com/a" }],
+      ["HTTPS://Example.COM/A", undefined, { url: "https://example.com/A" }],
+      [
+        "https://no-such-host.invalid/a https://example.com/",
+        undefined,
+        { url: "https://no-such-host.invalid/a" },
+      ],
+      [
+        "https://example.com/",
+        { prefer_small_media: true },
+        { url: "https://example.com/" },
+      ],
+      [
+        "https://example.com/",
+        { show_above_text: true },
+        { url: "https://example.com/", show_above_text: true },
+      ],
+      ["x", { url: "example.com" }, { url: "http://example.com/" }],
     ]) {
-      expect(unchanged.result).not.toHaveProperty("link_preview_options");
+      const { result } = await send(text, options);
+      expect(result.link_preview_options, text).toEqual(shown);
     }
     const legacy = await api("sendMessage", {
       chat_id: GROUP,
@@ -1009,7 +1031,9 @@ describe("bot sends", () => {
       message_id: chosen.result.message_id,
       text: "read https://example.com/f",
     });
-    expect(reset.result).not.toHaveProperty("link_preview_options");
+    expect(reset.result.link_preview_options).toEqual({
+      url: "https://example.com/f",
+    });
   });
 
   it("replies to a forum topic's creation message by default", async () => {
