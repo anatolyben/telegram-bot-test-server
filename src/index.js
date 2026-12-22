@@ -7961,7 +7961,7 @@ export async function startTestServer({
     const formatted = formatOrFail(text, p.parse_mode, p.entities);
     const options = linkPreviewOptions(p, formatted);
     return () => {
-      if (isEmptyText(formatted.text) && !options?.url) {
+      if (isEmptyText(formatted.text) && !previewUrl(p)) {
         throw new TelegramError(400, "Bad Request: text must be non-empty");
       }
       if ([...formatted.text].length > 4096)
@@ -8250,26 +8250,29 @@ export async function startTestServer({
   }
 
   /**
-   * Message.link_preview_options: the options a send or edit gave, only when
-   * they differ from the defaults. As TDLib keeps them, a disabled preview
-   * drops the URL, small or large media need an explicit URL
-   * (InputMessageText.cpp), and disabling the preview of a text without a
-   * link changes nothing (MessageContent.cpp).
+   * Message.link_preview_options of a bot's text. A bot sees the URL of its
+   * preview, the one given or else the text's first link, also when that page
+   * has none (MessageContent.cpp get_message_content). A disabled preview
+   * drops the URL and is shown only for a text with a link; small or large
+   * media need a URL given (InputMessageText.cpp).
    */
   function linkPreviewOptions(p, formatted) {
-    const given =
-      p.link_preview_options ??
-      (isTrue(p.disable_web_page_preview) ? { is_disabled: true } : null);
-    if (given === null || typeof given !== "object") return null;
+    const given = Object(
+      p.link_preview_options || {
+        is_disabled: isTrue(p.disable_web_page_preview),
+      },
+    );
+    const link = previewLink(formatted);
     const disabled = given.is_disabled === true;
-    const url = disabled ? "" : String(given.url ?? "");
+    const chosen = previewUrl(p);
+    const url = disabled ? "" : chosen || link;
     const options = {
-      ...(disabled && hasPreviewLink(formatted) ? { is_disabled: true } : {}),
-      ...(url ? { url } : {}),
-      ...(url && given.prefer_small_media === true
+      ...(disabled && link ? { is_disabled: true } : {}),
+      ...(url ? { url: checkLink(url).url ?? url } : {}),
+      ...(chosen && given.prefer_small_media === true
         ? { prefer_small_media: true }
         : {}),
-      ...(url && given.prefer_large_media === true
+      ...(chosen && given.prefer_large_media === true
         ? { prefer_large_media: true }
         : {}),
       ...(given.show_above_text === true ? { show_above_text: true } : {}),
@@ -8277,9 +8280,14 @@ export async function startTestServer({
     return Object.keys(options).length > 0 ? options : null;
   }
 
-  /** Whether a text has a link a preview could show (TDLib get_first_url). */
-  function hasPreviewLink({ text, entities }) {
-    return entities.some((entity) => {
+  /** The URL a request gives its link preview, or "" without one. */
+  function previewUrl({ link_preview_options: given }) {
+    return given?.is_disabled === true ? "" : String(given?.url ?? "");
+  }
+
+  /** The link a text's preview shows, or "" (TDLib get_first_url). */
+  function previewLink({ text, entities }) {
+    for (const entity of entities) {
       const url =
         entity.type === "url" && entity.length > 4
           ? text.slice(entity.offset, entity.offset + entity.length)
@@ -8287,14 +8295,17 @@ export async function startTestServer({
             ? String(entity.url ?? "")
             : "";
       const scheme = url.slice(0, 8).toLowerCase();
-      return (
+      if (
         url !== "" &&
         !["ton:", "ftp:", "tonsite:"].includes(scheme) &&
         !scheme.startsWith("tg:") &&
         // A bare domain gets no preview.
         (entity.type !== "url" || /[/?#]/.test(url))
-      );
-    });
+      ) {
+        return url;
+      }
+    }
+    return "";
   }
 
   /**
