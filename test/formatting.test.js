@@ -46,7 +46,7 @@ describe("HTML", () => {
       entities: [
         { type: "bold", offset: 0, length: 9 },
         { type: "italic", offset: 5, length: 4 },
-        { type: "text_link", offset: 16, length: 4, url: "https://e.com" },
+        { type: "text_link", offset: 16, length: 4, url: "https://e.com/" },
         { type: "code", offset: 21, length: 1 },
       ],
     });
@@ -134,7 +134,7 @@ describe("Markdown (legacy)", () => {
         { type: "bold", offset: 0, length: 1 },
         { type: "italic", offset: 2, length: 1 },
         { type: "code", offset: 4, length: 1 },
-        { type: "text_link", offset: 6, length: 1, url: "https://e.com" },
+        { type: "text_link", offset: 6, length: 1, url: "https://e.com/" },
       ],
     });
     expect(() => parseMarkdown("*open")).toThrow(
@@ -1207,6 +1207,51 @@ describe("formatting contract regressions", () => {
         .join(", "),
     ).toBe(expected);
   });
+
+  // What Telegram answered, recorded by test/live.test.js's calls.
+  it.each([
+    [
+      "HTML",
+      '<a href="https://example.com">a</a> <a href="EXAMPLE.com">b</a> <a href="nope">c</a>',
+      "a b c",
+      ["0 https://example.com/", "2 http://example.com/"],
+    ],
+    [
+      "HTML",
+      "<a>example.com/a</a> <a>nope</a>",
+      "example.com/a nope",
+      ["0 http://example.com/a"],
+    ],
+    [
+      "MarkdownV2",
+      "[a](https://example.com) [b](nope) [example\\.com/a] [nope]",
+      "a b example.com/a nope",
+      ["0 https://example.com/", "4 http://example.com/a"],
+    ],
+    [
+      "Markdown",
+      "[a](https://example.com) [b](nope) [example.com/a] [nope]",
+      "a b example.com/a nope",
+      ["0 https://example.com/", "4 http://example.com/a"],
+    ],
+  ])(
+    "rewrites or drops the links of %s %s",
+    async (mode, given, text, links) => {
+      const { api } = await setup();
+      const { result } = await api("sendMessage", {
+        chat_id: GROUP,
+        text: given,
+        parse_mode: mode,
+      });
+      expect(result.text).toBe(text);
+      expect(
+        result.entities.map(({ type, offset, url }) => {
+          expect(type).toBe("text_link");
+          return `${offset} ${url}`;
+        }),
+      ).toEqual(links);
+    },
+  );
 
   it("splits explicit styles that cross", async () => {
     const { api } = await setup();

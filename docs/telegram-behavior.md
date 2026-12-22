@@ -988,6 +988,11 @@ styles; code, pre and explicit links suppress overlapping automatic detection. N
 styles come back split where the inner one starts, so `<b>a<i>b</i>c</b>` is bold `a`, bold `bc`
 and italic `b`.
 
+A link in `parse_mode` text comes back as Telegram rewrites it: `https://example.com` as
+`https://example.com/` and `example.com` as `http://example.com/`. A URL Telegram does not take,
+such as one whose host has no dot, leaves the text without a link, where explicit `entities` fail. A
+link without a URL, `<a>example.com</a>` or `[example.com]`, links to its text.
+
 The tests cover malformed markup, crossed Markdown delimiters, invalid entity ranges
 (including surrogate-pair boundaries), style splitting around code, and overlapping blockquote
 normalization. These rules follow
