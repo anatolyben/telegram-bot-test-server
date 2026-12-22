@@ -11746,13 +11746,14 @@ export async function startTestServer({
         if (!existing) throw new TelegramError(400, "Message not found");
         return vote(existing, requireUser(id), subId, body.option_ids);
       }
-      if (method === "POST" && !subId) {
+      if (method === "POST" && (!subId || subId === "album")) {
         requireUser(id);
         if (deletedBots.has(chatBot.id)) {
           throw new TelegramError(400, "Bad Request: bot not found");
         }
         const { bot_id: _bot, ...message } = body;
-        return post(messageChat(id, chatBot.id), {
+        const send = subId ? postAlbum : post;
+        return send(messageChat(id, chatBot.id), {
           ...message,
           user_id: Number(id),
         });
@@ -12363,7 +12364,12 @@ export async function startTestServer({
     );
   }
 
-  /** A member posts 2 to 10 photos or videos as one album. */
+  /**
+   * A member posts 2 to 10 files as one album: photos and videos, or files of
+   * one other kind, as "documents and audio files can be only grouped in an
+   * album with messages of the same type"
+   * (https://core.telegram.org/bots/api#sendmediagroup).
+   */
   async function postAlbum(
     chat,
     { user_id: userId, items, message_thread_id },
@@ -12371,17 +12377,33 @@ export async function startTestServer({
     if (!Array.isArray(items) || items.length < 2 || items.length > 10) {
       throw new TelegramError(400, "an album needs 2 to 10 items");
     }
+    const kinds = new Set(items.map((item) => item?.type));
+    const albumKinds = ["photo", "video", "document", "audio"];
+    if ([...kinds].some((kind) => !albumKinds.includes(kind))) {
+      throw new TelegramError(
+        400,
+        "album items are photos, videos, documents or audio files",
+      );
+    }
+    if (kinds.size > 1 && (kinds.has("document") || kinds.has("audio"))) {
+      throw new TelegramError(
+        400,
+        "documents and audio files share an album only with their own kind",
+      );
+    }
     const mediaGroupId = String(nextMediaGroupId++);
     const ids = [];
     for (const item of items) {
-      if (!["photo", "video"].includes(item?.type)) {
-        throw new TelegramError(400, "album items are photos or videos");
-      }
       const { message_id: id } = await post(
         chat,
         {
           user_id: userId,
-          media: { type: item.type, base64: item.base64 },
+          media: {
+            type: item.type,
+            base64: item.base64,
+            file_name: item.file_name,
+            mime_type: item.mime_type,
+          },
           caption: item.caption,
           message_thread_id,
         },
@@ -12770,6 +12792,17 @@ export async function startTestServer({
     }
     const view = fileView(held.file);
     return view.kind === "live_photo" ? { ...view, kind: "video" } : view;
+  }
+
+  /** One file of an album, as the control API's request body has it. */
+  function albumItem({ type, bytes, fileName, mimeType, caption }) {
+    return {
+      type,
+      base64: Buffer.from(bytes ?? []).toString("base64"),
+      ...(fileName ? { file_name: fileName } : {}),
+      ...(mimeType ? { mime_type: mimeType } : {}),
+      ...(caption ? { caption } : {}),
+    };
   }
 
   /**
@@ -14411,12 +14444,14 @@ ${buttons}
     postAlbum: async (chatId, userId, items, { threadId } = {}) =>
       act("POST", `chats/${chatId}/albums`, {
         user_id: userId,
-        items: items.map((item) => ({
-          type: item.type,
-          base64: Buffer.from(item.bytes ?? []).toString("base64"),
-          ...(item.caption ? { caption: item.caption } : {}),
-        })),
+        items: items.map(albumItem),
         ...(threadId != null ? { message_thread_id: threadId } : {}),
+      }),
+    sendDirectAlbum: async (userId, items, { botId, threadId } = {}) =>
+      act("POST", `users/${userId}/dm/album`, {
+        items: items.map(albumItem),
+        ...(threadId != null ? { message_thread_id: threadId } : {}),
+        ...(botId != null ? { bot_id: botId } : {}),
       }),
     deleteMessage: (chatId, messageId, userId) =>
       act("POST", `chats/${chatId}/messages/${messageId}/delete`, {

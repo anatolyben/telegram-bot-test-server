@@ -132,9 +132,10 @@ action resolves once the update it causes has been handed to the bot
   `Can't revote in a quiz` (or in any poll without `allows_revoting`),
   `Can't retract vote in the poll`, `Can't access the chat` for someone not in it, and
   `Message is not a poll`. Resolves with the poll once the bot that sent it has its updates.
-- `postAlbum(chatId, userId, items, { threadId })`: the user posts 2 to 10 photos or videos as one
-  album (`media_group_id`); `items` are `{ type: "photo" | "video", bytes, caption? }`. Returns
-  `{ media_group_id, message_ids }`.
+- `postAlbum(chatId, userId, items, { threadId })`: the user posts 2 to 10 files as one album
+  (`media_group_id`): photos and videos, or only documents, or only audio files. `items` are
+  `{ type: "photo" | "video" | "document" | "audio", bytes, fileName?, mimeType?, caption? }`.
+  Returns `{ media_group_id, message_ids }`.
 - `editMessage(chatId, messageId, userId, { text, caption })`: the author edits their message; bots
   get `edited_message` (`edited_channel_post` in a channel). Text that shows nothing fails with
   `MESSAGE_EMPTY`. Returns `{ message_id, edit_date }`.
@@ -195,6 +196,8 @@ the first bot is the default.
   the `message_id`. `message` is text, or anything `post` takes but `sendAs`: a
   photo, other media with a caption, a reply to one of the bot's messages, a forward, a poll, a
   contact, a location or an earlier file. Empty text fails with `MESSAGE_EMPTY`.
+- `sendDirectAlbum(userId, items, { botId, threadId })`: the user sends the bot an album, as
+  `postAlbum` does in a chat.
 - `voteDirect(userId, messageId, optionIds, { botId })`: the user votes in a poll the bot sent to
   their private chat; works like `vote`.
 - `deleteDirectMessage(userId, messageId, { botId })`: the user deletes any message of their
@@ -456,8 +459,8 @@ API routes do; only the viewer (`/_fake/ui`) answers this computer alone. Keep t
 - `POST chats/:id/messages/:messageId/vote`: the user `{ user_id, option_ids }` votes in a poll
   (`option_ids: []` takes the vote back); returns the poll.
 - `POST chats/:id/albums`: the user posts an album
-  `{ user_id, items: [{ type: "photo" | "video", base64, caption? }] }`; returns
-  `{ media_group_id, message_ids }`.
+  `{ user_id, items: [{ type: "photo" | "video" | "document" | "audio", base64, file_name?,
+mime_type?, caption? }] }`; returns `{ media_group_id, message_ids }`.
 - `POST chats/:id/messages/:messageId/edit`: the author `{ user_id }` edits the `text` or
   `caption`.
 - `POST chats/:id/messages/:messageId/delete`: the user `{ user_id }` deletes the message, as
@@ -519,6 +522,8 @@ the query of a `GET`. The first bot is the default.
   `{ photo_base64, caption? }`, `{ media, caption? }`, `reply_to`, `forward_from`, `poll`,
   `contact`, `location`, `file_id`, `entities` or `caption_entities`, `message_thread_id?` and
   `bot_id?`.
+- `POST users/:id/dm/album`: the user sends the bot an album, with the same body as
+  `POST chats/:id/albums`, without `user_id` and with an optional `bot_id`.
 - `POST users/:id/dm/:messageId/vote`: the user `{ option_ids, bot_id? }` votes in a poll the bot
   sent privately.
 - `POST users/:id/dm/:messageId/delete`: the user `{ bot_id? }` deletes a message of the private
