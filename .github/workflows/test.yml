@@ -1,5 +1,5 @@
-# Runs the test suite on every push to main and on pull requests, on the
-# oldest supported Node and the current one. Its status is the README badge.
+# Runs the test suite on every push to main and on pull requests, on every
+# Node release line still supported. Its status is the README badge.
 name: Tests
 
 on:
@@ -16,23 +16,17 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        node: ["20", "24"]
+        node: ["22", "24", "26"]
     steps:
       - uses: actions/checkout@v6
       - uses: pnpm/action-setup@v4
         with:
           version: 11.22.0
-      # pnpm itself needs Node 22.13 or newer: install with Node 24, then run
-      # the suite on the Node version under test.
-      - uses: actions/setup-node@v6
-        with:
-          node-version: "24"
-          package-manager-cache: false
-      - run: pnpm install --frozen-lockfile
       - uses: actions/setup-node@v6
         with:
           node-version: ${{ matrix.node }}
           package-manager-cache: false
+      - run: pnpm install --frozen-lockfile
       - run: node --version && node node_modules/vitest/vitest.mjs run
         if: matrix.node != '24'
       # On Node 24 the same run also measures coverage for the README badge.
