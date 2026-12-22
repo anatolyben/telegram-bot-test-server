@@ -41,6 +41,7 @@ const isObject = (value) =>
  * subscript, superscript, reference and date_time). It shows the same.
  */
 const NESTING = {
+  __proto__: null,
   code: 0,
   spoiler: 2,
   bold: 3,
@@ -289,6 +290,7 @@ const OPAQUE = new Set([
 
 /** The types whose value is their text without its sign (RichText.cpp). */
 const FOUND_VALUES = {
+  __proto__: null,
   mention: ["username", "@"],
   hashtag: ["hashtag", "#"],
   cashtag: ["cashtag", "$"],
@@ -375,7 +377,14 @@ function detect(text) {
     else read(node.text);
   };
   read(text);
-  const entities = entitiesOf(characters);
+  // A found entity that runs into code, a link or a formula is dropped, as
+  // TDLib drops a found entity that intersects one a formatted text already
+  // has (MessageEntity.cpp remove_intersecting_entities). UNVERIFIED: that a
+  // rich message does the same.
+  const entities = entitiesOf(characters).filter(
+    ({ offset, length }) =>
+      !characters.slice(offset, offset + length).includes("\u0001"),
+  );
   if (!entities.length) return text;
 
   let offset = 0;
@@ -1226,6 +1235,7 @@ const ESCAPABLE = "!#$()*+-.=>[\\_`{|}~";
  * line, and only a space or tab as written keeps one from opening or closing.
  */
 const PAIRS = {
+  __proto__: null,
   "||": [/\|\|(?![ \t])([^\n]+?)(?<![ \t])\|\|/y, "spoiler"],
   "==": [/==(?![ \t])([^\n]+?)(?<![ \t])==/y, "marked"],
   "~~": [/~~(?!\s)([\s\S]+?)(?<!\s)~~/y, "strikethrough"],
@@ -1570,7 +1580,7 @@ function footnoteLink(name, context) {
 
 // ── Markdown: blocks ────────────────────────────────────────────────────────
 
-const HEADING = /^ {0,3}(#{1,6})(?!#)[ \t]*(.*?)(?:[ \t]+#+)?[ \t]*$/;
+const HEADING = /^ {0,3}(#{1,6})(?=[ \t]|$)[ \t]*(.*?)(?:[ \t]+#+)?[ \t]*$/;
 const RULE = /^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/;
 const FENCE = /^( {0,3})(`{3,}(?=[^`]*$)|~{3,})[ \t]*([^\s`]*)/;
 const QUOTE = /^ {0,3}> ?/;
