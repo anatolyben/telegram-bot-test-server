@@ -2365,6 +2365,29 @@ describe("answers recorded in a private chat", () => {
     }
   });
 
+  it("refuses an empty file, and keeps a file name's extension", async () => {
+    const { call, upload } = await privateSetup();
+    expect(
+      await upload("sendDocument", {}, { document: [Buffer.alloc(0), "a"] }),
+    ).toMatchObject({
+      error_code: 400,
+      description: "Bad Request: file must be non-empty",
+    });
+    for (const [name, extension] of [
+      ["a.PDF", ".PDF"],
+      ["a.tar.gz", ".gz"],
+      ["x.t-x", ".t-x"],
+      ["noext", ""],
+    ]) {
+      const document = [Buffer.from("hello"), name];
+      const { result } = await upload("sendDocument", {}, { document });
+      const { file_id } = result.document;
+      expect((await call("getFile", { file_id })).result.file_path).toBe(
+        `documents/${file_id}${extension}`,
+      );
+    }
+  });
+
   it("answers the methods for groups and channels", async () => {
     const { ann, call, upload } = await privateSetup();
     const user = { user_id: ann };
@@ -2451,6 +2474,50 @@ describe("answers recorded in a private chat", () => {
         premium_subscription: true,
         gifts_from_channels: true,
       },
+    });
+  });
+
+  it("keeps a location's accuracy, and sends a venue without a name", async () => {
+    const { call } = await privateSetup();
+    const point = { latitude: 1, longitude: 2 };
+    for (const [horizontal_accuracy, kept] of [
+      [12.5, { horizontal_accuracy: 13 }],
+      [0.2, { horizontal_accuracy: 1 }],
+      [2000, { horizontal_accuracy: 1500 }],
+      [-3, {}],
+    ]) {
+      const sent = await call("sendLocation", {
+        ...point,
+        horizontal_accuracy,
+      });
+      expect(sent.result.location).toEqual({ ...point, ...kept });
+    }
+    const venue = async (params) =>
+      (await call("sendVenue", { ...point, ...params })).result.venue;
+    expect(await venue({ title: " t ", foursquare_id: "f" })).toEqual({
+      location: point,
+      title: "t",
+      address: "",
+      foursquare_id: "f",
+    });
+    expect(await venue({ google_place_type: "g" })).toEqual({
+      location: point,
+      title: "",
+      address: "",
+      google_place_type: "g",
+    });
+  });
+
+  it("names a missing message to react to", async () => {
+    const { call } = await privateSetup();
+    expect(
+      await call("setMessageReaction", {
+        message_id: 2 ** 31 - 1,
+        reaction: [{ type: "emoji", emoji: "👍" }],
+      }),
+    ).toMatchObject({
+      status: 400,
+      description: "Bad Request: message to react not found",
     });
   });
 
