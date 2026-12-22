@@ -161,6 +161,29 @@ describe("Markdown", () => {
     ]);
   });
 
+  it("shows nothing for an empty formula", () => {
+    expect(html("a <tg-math/> b")).toEqual([paragraph("a  b")]);
+    expect(markdown("a <tg-math/> b and more")).toEqual([
+      paragraph("a  b and more"),
+    ]);
+  });
+
+  it("reads long runs of markup in about linear time", () => {
+    for (const source of [
+      "a*".repeat(8000),
+      "**@abcde** ".repeat(1500),
+      "[".repeat(16000),
+    ]) {
+      const start = performance.now();
+      try {
+        markdown(source);
+      } catch {
+        // Too large is an answer too; only the time is checked.
+      }
+      expect(performance.now() - start).toBeLessThan(1000);
+    }
+  });
+
   it("finds no link that runs into code", () => {
     expect(markdown("GET https://e.com/?q=`a`")).toEqual([
       paragraph(["GET https://e.com/?q=", { type: "code", text: "a" }]),
@@ -769,6 +792,22 @@ describe("the viewer", () => {
       );
     expect(link("https://e.com")).toContain('href="https://e.com"');
     expect(link("javascript:alert(1)")).not.toContain("href");
+  });
+
+  it("links an address to the address, not to the text shown", () => {
+    const html = renderRichMessage(
+      {
+        blocks: [
+          paragraph({
+            type: "email_address",
+            text: "contact us",
+            email_address: "a@b.com",
+          }),
+        ],
+      },
+      ctx,
+    );
+    expect(html).toContain('href="mailto:a@b.com"');
   });
 
   it("draws a message, a reply to it and a draft", async () => {

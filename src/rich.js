@@ -386,6 +386,31 @@ function detect(text) {
       !characters.slice(offset, offset + length).includes("\u0001"),
   );
   if (!entities.length) return text;
+  // Where entities start or end, in order, and the entities by where they
+  // start: looked up for every piece, so never walked whole.
+  const allCuts = [
+    ...new Set(
+      entities.flatMap((entity) => [
+        entity.offset,
+        entity.offset + entity.length,
+      ]),
+    ),
+  ].sort((a, b) => a - b);
+  const startingAt = new Map();
+  for (const entity of entities) {
+    if (!startingAt.has(entity.offset)) startingAt.set(entity.offset, entity);
+  }
+  /** The first index of allCuts above `value`. */
+  const cutAfter = (value) => {
+    let low = 0;
+    let high = allCuts.length;
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      if (allCuts[middle] <= value) low = middle + 1;
+      else high = middle;
+    }
+    return low;
+  };
 
   let offset = 0;
   // Pieces of one list stay apart where no entity is.
@@ -401,15 +426,11 @@ function detect(text) {
           continue;
         }
         const end = offset + piece.length;
-        const cuts = [
-          ...new Set(
-            entities.flatMap((entity) => [
-              entity.offset,
-              entity.offset + entity.length,
-            ]),
-          ),
-        ].filter((cut) => cut > offset && cut < end);
-        for (const cut of [...cuts.sort((a, b) => a - b), end]) {
+        const cuts = [];
+        for (let at = cutAfter(offset); allCuts[at] < end; at++) {
+          cuts.push(allCuts[at]);
+        }
+        for (const cut of [...cuts, end]) {
           pieces.push({
             from: offset,
             to: cut,
@@ -420,13 +441,18 @@ function detect(text) {
       }
       const out = [];
       for (let index = 0; index < pieces.length; index++) {
-        const entity = entities.find(
-          (each) => !each.used && each.offset === pieces[index].from,
-        );
+        const found = startingAt.get(pieces[index].from);
+        const entity = found && !found.used ? found : undefined;
         const end = entity && entity.offset + entity.length;
-        const last = entity
-          ? pieces.findIndex((piece, at) => at >= index && piece.to === end)
-          : -1;
+        let last = -1;
+        if (entity) {
+          for (let at = index; at < pieces.length; at++) {
+            if (pieces[at].to === end) {
+              last = at;
+              break;
+            }
+          }
+        }
         // UNVERIFIED: an entity that only partly covers a styled span; none
         // is made here.
         if (last < 0 || (entity.offset < start && end > offset)) {
@@ -640,10 +666,9 @@ function inlineElement({ name, attributes, raw }, parts, context) {
       const text = finish(parts);
       return node && text !== "" ? [wrap(node, text)] : parts;
     }
+    // A formula with nothing in it, <tg-math/> among them, shows nothing.
     case "tg-math":
-      return raw === ""
-        ? []
-        : [{ type: "mathematical_expression", expression: raw }];
+      return raw ? [{ type: "mathematical_expression", expression: raw }] : [];
     case "tg-button":
       return [
         {
@@ -1247,15 +1272,26 @@ const MAIL_AUTOLINK = /<([^\s<>:@]+@[^\s<>:@]+)>/y;
 // "$5 and $6" is none. UNVERIFIED: which dollar signs Telegram pairs.
 const MATH = /\$\$([^$]+)\$\$|\$(?![\s$])((?:\\.|[^$\\\n])+?)(?<!\s)\$(?!\d)/y;
 
-/** The "]" that closes the "[" at `start`; an escaped one closes it too. */
-function closingBracket(source, start) {
-  let depth = 0;
-  for (let index = start; index < source.length; index++) {
-    if (source[index] === "\\" && source[index + 1] !== "]") index += 1;
-    else if (source[index] === "[") depth += 1;
-    else if (source[index] === "]" && --depth === 0) return index;
+/**
+ * The "]" that closes the "[" at `start`; an escaped one closes it too.
+ * Every pair of a source is found in one pass and kept in `context`, so
+ * that a run of "[" is not walked once for each.
+ */
+function closingBracket(source, start, context) {
+  let closes = context.brackets.get(source);
+  if (!closes) {
+    closes = new Map();
+    const open = [];
+    for (let index = 0; index < source.length; index++) {
+      if (source[index] === "\\" && source[index + 1] !== "]") index += 1;
+      else if (source[index] === "[") open.push(index);
+      else if (source[index] === "]" && open.length) {
+        closes.set(open.pop(), index);
+      }
+    }
+    context.brackets.set(source, closes);
   }
-  return -1;
+  return closes.get(start) ?? -1;
 }
 
 /** `(target "title")` at `start`, read as written: it has no escapes. */
@@ -1291,41 +1327,54 @@ function linkTail(source, start) {
 
 /** Emphasis of `*` and `_` in a run of parts (CommonMark's algorithm). */
 function emphasize(parts) {
-  for (let at = 0; at < parts.length; at++) {
-    const closer = parts[at];
-    if (!(closer instanceof Delimiter) || !closer.canClose) continue;
-    const start = parts.findLastIndex(
-      (part, index) =>
-        index < at &&
-        part instanceof Delimiter &&
-        part.char === closer.char &&
-        part.canOpen &&
-        part.length > 0 &&
-        !(
-          (part.inside || closer.inside) &&
-          (part.total + closer.total) % 3 === 0 &&
-          (part.total % 3 !== 0 || closer.total % 3 !== 0)
-        ),
-    );
-    if (start < 0) continue;
-    const opener = parts[start];
-    const strong = opener.length >= 2 && closer.length >= 2;
-    const text = finish(parts.slice(start + 1, at));
-    const width = strong ? 2 : 1;
-    opener.length -= width;
-    closer.length -= width;
-    const made = wrap({ type: strong ? "bold" : "italic" }, text);
-    parts.splice(
-      start,
-      at - start + 1,
-      ...(opener.length ? [opener] : []),
-      made,
-      ...(closer.length ? [closer] : []),
-    );
-    // Read the rest of the closer again, or go on after the span.
-    at = start + (opener.length ? 1 : 0);
+  // The parts read so far, with every span already made; the delimiters
+  // among them are found through `openers`, the indexes of those that may
+  // still open, so that neither a span nor a search walks the whole run.
+  const done = [];
+  const openers = [];
+  for (const part of parts) {
+    let closer = part;
+    while (closer instanceof Delimiter && closer.canClose) {
+      const at = openers.findLastIndex((index) => {
+        const opener = done[index];
+        return (
+          opener.char === closer.char &&
+          opener.length > 0 &&
+          !(
+            (opener.inside || closer.inside) &&
+            (opener.total + closer.total) % 3 === 0 &&
+            (opener.total % 3 !== 0 || closer.total % 3 !== 0)
+          )
+        );
+      });
+      if (at < 0) break;
+      const start = openers[at];
+      const opener = done[start];
+      const strong = opener.length >= 2 && closer.length >= 2;
+      const width = strong ? 2 : 1;
+      const made = wrap(
+        { type: strong ? "bold" : "italic" },
+        finish(done.splice(start + 1)),
+      );
+      // Delimiters inside the span can no longer open.
+      openers.length = at + 1;
+      opener.length -= width;
+      closer.length -= width;
+      if (opener.length === 0) {
+        done.pop();
+        openers.pop();
+      }
+      done.push(made);
+      // The rest of the closer is read again.
+      if (closer.length === 0) closer = null;
+    }
+    if (closer === null) continue;
+    if (closer instanceof Delimiter && closer.canOpen) {
+      openers.push(done.length);
+    }
+    done.push(closer);
   }
-  return parts;
+  return done;
 }
 
 const isSpace = (char) => char === undefined || /\s/.test(char);
@@ -1507,7 +1556,7 @@ function parseInline(source, context) {
       }
       return tag.end;
     }
-    if (tag.name === "tg-math") {
+    if (tag.name === "tg-math" && !tag.alone) {
       const { inner, end } = elementEnd(from, tag);
       const raw = decode(from.slice(tag.end, inner)).trim();
       add(...inlineElement({ ...tag, raw }, [], context));
@@ -1522,7 +1571,7 @@ function parseInline(source, context) {
   function bracketAt(from, index) {
     const image = from[index] === "!";
     const start = image ? index + 1 : index;
-    const close = closingBracket(from, start);
+    const close = closingBracket(from, start, context);
     if (close < 0) return null;
     const label = from.slice(start + 1, close);
     const footnote = /^\^([^\s\]]+)$/.exec(label)?.[1];
@@ -1533,7 +1582,9 @@ function parseInline(source, context) {
     let tail = linkTail(from, close + 1);
     if (!tail) {
       const second =
-        from[close + 1] === "[" ? closingBracket(from, close + 1) : -1;
+        from[close + 1] === "["
+          ? closingBracket(from, close + 1, context)
+          : -1;
       const given = second < 0 ? "" : from.slice(close + 2, second);
       const definition = context.definitions.get(labelKey(given || label));
       if (!definition) return null;
@@ -2009,6 +2060,7 @@ function parseLines(lines, context) {
 export function markdownBlocks(source, { media, user }) {
   const lines = source.replace(/\r\n?/g, "\n").split("\n");
   const context = {
+    brackets: new Map(),
     definitions: new Map(),
     footnotes: new Map(),
     media: () => ({ type: "divider" }),

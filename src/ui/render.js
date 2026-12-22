@@ -553,7 +553,10 @@ export function renderRichText(text, ctx) {
     default: {
       const type =
         { url: "text_link", email_address: "email" }[text.type] ?? text.type;
-      const tags = entityTags({ ...text, type }, richPlain(text));
+      // A link to an address may show other text: it opens the address.
+      const covered =
+        text.type === "email_address" ? text.email_address : richPlain(text);
+      const tags = entityTags({ ...text, type }, covered);
       return `${tags.open}${inner()}${tags.close}`;
     }
   }
