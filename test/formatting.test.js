@@ -717,17 +717,15 @@ describe("bot sends", () => {
     expect(explicit.result.entities).toEqual([
       { type: "text_mention", offset: 0, length: 3, user },
     ]);
-    // A user the bot has never seen has no name to show.
+    // Telegram drops one of a user it does not know.
     const unknown = await api("sendMessage", {
       chat_id: GROUP,
-      text: '<a href="tg://user?id=42">x</a>',
+      text: '<b>a<a href="tg://user?id=42">x</a>b</b>',
       parse_mode: "HTML",
     });
-    expect(unknown.result.entities[0].user).toEqual({
-      id: 42,
-      is_bot: false,
-      first_name: "",
-    });
+    expect(unknown.result.entities).toEqual([
+      { type: "bold", offset: 0, length: 3 },
+    ]);
   });
 
   it("answers reply_parameters and reply_to_message_id with reply_to_message", async () => {

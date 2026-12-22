@@ -511,7 +511,8 @@ describe("messages and buttons", () => {
       ...hosts([`${long(63)}.com`, `a.${long(64)}`, `a.${long(64, "é")}`]),
       ...paths(["", "?x", "#x", "/a'b", "/(x", "/x]y", "/[x]{y}|^`", "/é"]),
       ...paths(['/a"', "/a<", "/a»", "/%zz"]),
-      "tg://resolve?domain=x",
+      ...["tg://resolve?domain=x", "tg://a_b/é", 'ton://a?x="'],
+      ...[`tg://${long(253)}`, "tonsite://a.ton/x", "tonsite://1.2.3.4"],
     ];
     const dropped = [
       ...hosts(["user@example.com", "user:pw@example.com", "[::1]"]),
@@ -521,6 +522,8 @@ describe("messages and buttons", () => {
       ...hosts([`${long(64)}.com`, `a.${long(65)}`, `${long(32, "é")}.com`]),
       ...hosts(["teiegram.org", `${long(300, "a.")}com`]),
       ...paths(['/a"b', "/a<b>", "/?a=«b", "/#a”b", '/""', "/a\u00a0b"]),
+      ...['tg://a?x="b"', "ton://a/b<c", `tg://${long(254)}`],
+      ...["tonsite://ab", "tonsite://a.b", "tonsite://a_b.ton"],
     ];
     expect(await kept(taken)).toEqual(taken);
     expect(await kept(dropped)).toEqual([]);
@@ -568,6 +571,194 @@ describe("messages and buttons", () => {
         [{ type: "bold", offset: 9, length: 1 }, link("nope")],
         invalid("nope", "Wrong HTTP URL"),
       ],
+    ]) {
+      expect(await send(...entities)).toMatchObject({
+        status: 400,
+        description: `Bad Request: ${reason}`,
+      });
+    }
+  });
+
+  it("previews the links Telegram previews", async () => {
+    const { server, api } = await setup();
+    const preview = async (text, more) =>
+      (await api("sendMessage", { chat_id: GROUP, text, ...more })).result
+        .link_preview_options;
+    const given = (url) =>
+      api("sendMessage", {
+        chat_id: GROUP,
+        text: "x",
+        link_preview_options: { url },
+      });
+    const page = "http://example.com";
+    for (const [url, shown] of [
+      ["example.com", `${page}/`],
+      ["https://example.com:80/", "https://example.com/"],
+      [`${page}#f`, `${page}/`],
+      [`${page}/a/?#f`, `${page}/a`],
+      [`${page}/a//?x??`, `${page}/a?x`],
+      [`${page}//a//../b`, `${page}/a//../b`],
+      [`${page}/é%zz?a=(é|b)"`, `${page}/%C3%A9%zz?a=(%C3%A9%7Cb)%22`],
+      ["http://ПРИМЕР.xn--p1ai/", "http://пример.рф/"],
+      ["http://a.12/", "http://a.12/"],
+    ]) {
+      expect((await given(url)).result.link_preview_options).toEqual({
+        url: shown,
+      });
+    }
+
+    const before = await server.getMessages(GROUP);
+    for (const url of [
+      ...["nope", "http://localhost/", "tg://resolve?domain=x", "ftp://a.com/"],
+      ...["http://127.0.0.1/", "http://[::1]/", "http://example.com:8080/"],
+      ...["http://user@example.com/", "http://@example.com/", `${page}/a b`],
+      ...["http://foo.local/", "http://foo.onion/", "http://a.b/"],
+    ]) {
+      expect(await given(url)).toMatchObject({
+        status: 400,
+        description: "Bad Request: WEBPAGE_URL_INVALID",
+      });
+    }
+    for (const [text, reason] of [
+      ["x".repeat(4097), "message is too long"],
+      [" ", "MESSAGE_EMPTY"],
+    ]) {
+      const link_preview_options = { url: "nope" };
+      expect(
+        await api("sendMessage", {
+          chat_id: GROUP,
+          text,
+          link_preview_options,
+        }),
+      ).toMatchObject({ description: `Bad Request: ${reason}` });
+    }
+    expect(await server.getMessages(GROUP)).toEqual(before);
+
+    // A text's first link that can have one, without its user info.
+    const next = "http://example.org/";
+    for (const first of [
+      ...["http://127.0.0.1/", "http://example.com:8080/", "ton://a"],
+      ...["http://foo.local/", "example.com", "example.com?x"],
+    ]) {
+      expect(await preview(`${first} ${next}`)).toEqual({ url: next });
+    }
+    expect(await preview("http://user@example.com:80/x#y")).toEqual({
+      url: `${page}/x`,
+    });
+    expect(await preview("http://127.0.0.1/")).toBeUndefined();
+    const link_preview_options = { is_disabled: true };
+    expect(
+      await preview("http://127.0.0.1/", { link_preview_options }),
+    ).toEqual(link_preview_options);
+  });
+
+  it("finds no ~ in a domain, and no part of a tonsite: link", async () => {
+    const { api } = await setup();
+    const text = "http://a~b.com/x ~a.com tonsite://ab tonsite://a.ton";
+    const { result } = await api("sendMessage", { chat_id: GROUP, text });
+    expect(
+      result.entities.map(({ offset, length }) =>
+        text.slice(offset, offset + length),
+      ),
+    ).toEqual(["b.com/x", "a.com", "tonsite://a.ton"]);
+  });
+
+  it("checks the web_app buttons of a reply keyboard", async () => {
+    const { server, api } = await setup();
+    const ann = await server.createUser();
+    await server.sendDirectMessage(ann, "/start");
+    const send = (button, chat_id = ann) =>
+      api("sendMessage", {
+        chat_id,
+        text: "x",
+        reply_markup: { keyboard: [["plain", { text: "Go", ...button }]] },
+      });
+    const app = (url) => ({ web_app: { url } });
+    expect((await send(app("https://example.com"))).ok).toBe(true);
+    // It is a contact button.
+    const contact = { ...app("nope"), request_contact: true };
+    expect((await send(contact)).ok).toBe(true);
+    const invalid = (url, reason) =>
+      `keyboard button Web App URL '${url}' is invalid: ${reason}`;
+    const http = "http://example.com/";
+    for (const [button, reason, chat] of [
+      [app(http), invalid(http, "Only HTTPS links are allowed")],
+      [
+        app("https://localhost/"),
+        invalid("https://localhost/", "Wrong HTTP URL"),
+      ],
+      [
+        app("tg://user?id=1"),
+        "link to a user can't be used in Web App URL buttons",
+      ],
+      [app("https://a.b/"), "BUTTON_URL_INVALID"],
+      [{ web_app: {} }, `can't parse KeyboardButton: Can't find field "url"`],
+      [
+        { web_app: "x" },
+        `can't parse KeyboardButton: Field "web_app" must be of type Object`,
+      ],
+      [
+        app("https://example.com"),
+        "web App buttons can be used in private chats only",
+        GROUP,
+      ],
+    ]) {
+      expect(await send(button, chat)).toMatchObject({
+        status: 400,
+        description: `Bad Request: ${reason}`,
+      });
+    }
+  });
+
+  it("refuses an explicit entity in Telegram's words", async () => {
+    const { api } = await setup();
+    const send = (...entities) =>
+      api("sendMessage", {
+        chat_id: GROUP,
+        text: "a😀c",
+        entities: entities.map((entity) => ({
+          type: "bold",
+          offset: 0,
+          length: 1,
+          ...entity,
+        })),
+      });
+    expect((await send({ offset: "0" })).result.entities).toEqual([
+      { type: "bold", offset: 0, length: 1 },
+    ]);
+    const parse = "can't parse MessageEntity: ";
+    for (const [entities, reason] of [
+      [
+        [{ offset: 9 }],
+        "entity begins after the end of the text at UTF-16 offset 9",
+      ],
+      [
+        [{ length: 9 }],
+        "entity beginning at UTF-16 offset 0 ends after the end of the text at UTF-16 offset 9",
+      ],
+      // They become one.
+      [
+        [{ length: 9 }, { length: 2 }],
+        "entity beginning at UTF-16 offset 0 ends after the end of the text at UTF-16 offset 9",
+      ],
+      [
+        [{ offset: 2 }],
+        "entity begins in a middle of a UTF-16 symbol at byte offset 5",
+      ],
+      [
+        [{ offset: 1 }],
+        "entity beginning at UTF-16 offset 1 ends in a middle of a UTF-16 symbol at byte offset 5",
+      ],
+      [[{ offset: -1 }], "receive an entity with incorrect offset -1"],
+      [
+        [{ length: 1000001 }],
+        "receive an entity with incorrect length 1000001",
+      ],
+      [[{ offset: undefined }], `${parse}Can't find field "offset"`],
+      [[{ length: null }], `${parse}Field "length" must be a Number`],
+      [[{ offset: 0.5 }], `${parse}Field "offset" must be a valid Number`],
+      [[{ type: "text_mention" }], `${parse}Can't find field "user"`],
+      [[{ type: "text_mention", user: { id: 0 } }], "user not found"],
     ]) {
       expect(await send(...entities)).toMatchObject({
         status: 400,

@@ -228,6 +228,7 @@ const SCENARIOS = {
     const urls = [
       ...[...hosts, "1.2.3.4", "a.bc", "a.12"].map((host) => `http://${host}/`),
       ...paths.map((path) => `http://example.com/${path}`),
+      ...["tg://a", 'tg://a?x="b"', "tonsite://a.ton", "tonsite://a.b"],
     ];
     await call("sendMessage", {
       text: "x ".repeat(urls.length),
@@ -246,6 +247,10 @@ const SCENARIOS = {
         entities: [{ type: "text_link", offset: 0, length: 1, url }],
       });
     }
+    await call("sendMessage", {
+      text: '<b>a<a href="tg://user?id=1">b</a>c</b>',
+      parse_mode: "HTML",
+    });
     const link = (text) => `<a href="http://a.b/">${text}</a>`;
     await call("sendMessage", {
       text: `<b>a${link("b")}c</b> ${link("x <i>y</i>")} ${link("example.com @telegram")}`,
@@ -256,6 +261,34 @@ const SCENARIOS = {
         rich_message: { markdown: `a **[b](${url}) c**` },
       });
     }
+  },
+  "wrong entities": async (call) => {
+    for (const entity of [
+      ...[{ offset: 9 }, { length: 9 }, { offset: 2 }, { offset: 1 }],
+      ...[{ offset: -1 }, { length: 1000001 }, { offset: undefined }],
+      ...[{ offset: 0.5 }, { type: "text_mention", user: { id: 0 } }],
+    ]) {
+      await call("sendMessage", {
+        text: "a😀c",
+        entities: [{ type: "bold", offset: 0, length: 1, ...entity }],
+      });
+    }
+  },
+  "reply keyboards": async (call) => {
+    for (const url of [
+      ...["https://example.com", "http://example.com", "https://localhost"],
+      ...["https://a.b/", "tg://user?id=1", undefined],
+    ]) {
+      const button = { text: "Go", web_app: { url } };
+      await call("sendMessage", {
+        text: "x",
+        reply_markup: { keyboard: [[button]], one_time_keyboard: true },
+      });
+    }
+    await call("sendMessage", {
+      text: "x",
+      reply_markup: { remove_keyboard: true },
+    });
   },
   "entities found in plain text": async (call) => {
     await call("sendMessage", {
@@ -271,6 +304,12 @@ const SCENARIOS = {
       { text: url, link_preview_options: { prefer_small_media: true } },
       { text: url, link_preview_options: { show_above_text: true } },
       { text: "x", link_preview_options: { url: "example.com" } },
+      { text: "x", link_preview_options: { url: "https://example.com:80#f" } },
+      { text: "x", link_preview_options: { url: "http://127.0.0.1/" } },
+      { text: "x", link_preview_options: { url: "nope" } },
+      { text: " ", link_preview_options: { url: "nope" } },
+      { text: `http://127.0.0.1/ http://example.com:8080/ ${url}` },
+      { text: "http://a~b.com ~a.com tonsite://ab" },
     ]) {
       await call("sendMessage", params);
     }

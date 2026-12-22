@@ -217,7 +217,9 @@ function linkNode(target, user) {
     const found = user(Number(mention[1]));
     return found ? { type: "text_mention", user: found } : {};
   }
-  if (/^(?:tg|ton|tonsite):/i.test(target)) return { type: "url", url: target };
+  if (/^(?:tg|ton|tonsite):/i.test(target)) {
+    return takesLink(target) ? { type: "url", url: target } : {};
+  }
   const web = /^(?:(https?):\/\/)?([^\s/?#]+)([^\s]*)$/i.exec(target);
   if (!web || !(web[1] || /^[^:@]+\.[^:.@]+(?::\d+)?$/.test(web[2]))) {
     return null;
