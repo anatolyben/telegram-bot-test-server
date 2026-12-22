@@ -876,6 +876,13 @@ message checks. Sends, business sends, edits, ephemeral edits and `stopPoll` all
 send checks `inline_keyboard` even when a reply `keyboard` sent with it wins. `stopPoll` does not
 put its keyboard on the message here.
 
+A button's URL is checked and rewritten as TDLib does it: `example.com` comes back as
+`http://example.com/`, and a host without a dot, `http://localhost:3000` included, fails with
+`inline keyboard button URL 'http://localhost:3000' is invalid: Wrong HTTP URL`. `web_app` and
+`login_url` take only HTTPS links. A `tg://user?id=` link to a user this server does not know fails
+with `BUTTON_USER_INVALID`. The URLs are checked once the chat, and a reply's or an edit's message,
+are found, and before the text's length.
+
 ### Callback queries
 
 Answering a query that was never sent fails. Answer text is limited to 200 characters; a longer
