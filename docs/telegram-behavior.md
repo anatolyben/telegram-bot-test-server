@@ -743,6 +743,12 @@ by any bot's file_id for it (`fileId`): the message keeps its kind, `file_unique
 first sender said, and needs the permission for that kind. A new upload of the same bytes is a new
 file with a new `file_unique_id`.
 
+A bot uploads photos of up to 10 MB and other files of up to 50 MB, and a photo's sides add up to at
+most 10000 with a ratio of at most 20, as the Bot API docs say; an image whose header this server
+cannot read passes. Unverified: the errors, here `Request Entity Too Large` (413) and
+`PHOTO_INVALID_DIMENSIONS`, which bots report. `getFile` on a file over 20 MB fails with
+`file is too big`, as in the Bot API server.
+
 Telegram's docs: [sending files](https://core.telegram.org/bots/api#sending-files).
 
 ## Buttons and ephemeral messages

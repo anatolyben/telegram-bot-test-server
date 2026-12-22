@@ -1437,6 +1437,60 @@ describe("polls, forwards and media", () => {
     expect(copied.message).not.toHaveProperty("media_group_id");
   });
 
+  it("holds a bot's uploads and downloads to the Bot API's limits", async () => {
+    const { fake, api } = await setup();
+    const MB = 1024 * 1024;
+    const png = (width, height) => {
+      const bytes = Buffer.alloc(33);
+      bytes.write("\x89PNG", "latin1");
+      bytes.writeUInt32BE(width, 16);
+      bytes.writeUInt32BE(height, 20);
+      return bytes;
+    };
+    const send = async (kind, bytes) => {
+      const body = new FormData();
+      body.append("chat_id", String(GROUP));
+      body.append(kind, new Blob([bytes]), "file");
+      const method = kind === "photo" ? "sendPhoto" : "sendDocument";
+      const response = await fetch(`${fake.origin}/bot${TOKEN}/${method}`, {
+        method: "POST",
+        body,
+      });
+      return (await response.json()).description ?? "sent";
+    };
+
+    expect(await send("photo", Buffer.alloc(10 * MB + 1))).toBe(
+      "Request Entity Too Large",
+    );
+    expect(await send("document", Buffer.alloc(10 * MB + 1))).toBe("sent");
+    expect(await send("document", Buffer.alloc(50 * MB + 1))).toBe(
+      "Request Entity Too Large",
+    );
+    const badSides = "Bad Request: PHOTO_INVALID_DIMENSIONS";
+    expect(await send("photo", png(6000, 4001))).toBe(badSides);
+    expect(await send("photo", png(100, 2001))).toBe(badSides);
+    expect(await send("photo", png(6000, 4000))).toBe("sent");
+    expect(await send("document", png(100, 2001))).toBe("sent");
+
+    const ann = await fake.createUser();
+    const fileOf = async (size) => {
+      const id = await fake.sendDirectMessage(ann, {
+        media: { type: "document", bytes: Buffer.alloc(size) },
+      });
+      const messages = await fake.getDirectMessages(ann);
+      return messages.find((message) => message.message_id === id).document;
+    };
+    const large = await fileOf(20 * MB + 1);
+    expect(await api("getFile", { file_id: large.file_id })).toMatchObject({
+      error_code: 400,
+      description: "Bad Request: file is too big",
+    });
+    const taken = await fileOf(20 * MB);
+    expect(await api("getFile", { file_id: taken.file_id })).toMatchObject({
+      result: { file_size: 20 * MB },
+    });
+  });
+
   it("replaces a message's photo, and refuses a replacement that changes nothing", async () => {
     const { fake, api } = await setup();
     const form = (fields) => {

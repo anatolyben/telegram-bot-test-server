@@ -1199,11 +1199,10 @@ function guessMimeType(fileName) {
 }
 
 /**
- * A photo's width and height from its PNG, GIF or JPEG header, scaled down to
- * Telegram's largest photo size, "bounded by 2560x2560 pixels"
- * (https://core.telegram.org/api/files); none when the header is unreadable.
+ * An image's width and height from its PNG, GIF or JPEG header, or null when
+ * the header is unreadable.
  */
-function photoDimensions(bytes) {
+function imageSides(bytes) {
   let size = null;
   if (bytes.length >= 24 && bytes.toString("latin1", 1, 4) === "PNG") {
     size = [bytes.readUInt32BE(16), bytes.readUInt32BE(20)];
@@ -1224,12 +1223,49 @@ function photoDimensions(bytes) {
       at += 2 + bytes.readUInt16BE(at + 2);
     }
   }
-  if (!size?.[0] || !size[1]) return {};
+  return size?.[0] && size[1] ? size : null;
+}
+
+/**
+ * A photo's width and height, scaled down to Telegram's largest photo size,
+ * "bounded by 2560x2560 pixels" (https://core.telegram.org/api/files); none
+ * when its header is unreadable.
+ */
+function photoDimensions(bytes) {
+  const size = imageSides(bytes);
+  if (!size) return {};
   const scale = Math.min(1, 2560 / Math.max(...size));
   return {
     width: Math.round(size[0] * scale),
     height: Math.round(size[1] * scale),
   };
+}
+
+// "10 MB max size for photos, 50 MB for other files", and "The maximum file
+// size to download is 20 MB" (https://core.telegram.org/bots/api#sending-files
+// and #file; the Bot API server's MAX_DOWNLOAD_FILE_SIZE).
+const MB = 1024 * 1024;
+const MAX_PHOTO_UPLOAD = 10 * MB;
+const MAX_UPLOAD = 50 * MB;
+const MAX_DOWNLOAD = 20 * MB;
+
+/**
+ * Refuse an upload over the Bot API's limits, and a photo whose "width and
+ * height must not exceed 10000 in total", with a "ratio [of] at most 20"
+ * (https://core.telegram.org/bots/api#sendphoto). An image whose header is
+ * unreadable passes. UNVERIFIED: the errors, which the docs do not name; they
+ * are those bots report.
+ */
+function requireUploadable(bytes, kind) {
+  if (bytes.length > (kind === "photo" ? MAX_PHOTO_UPLOAD : MAX_UPLOAD)) {
+    throw new TelegramError(413, "Request Entity Too Large");
+  }
+  const sides = kind === "photo" ? imageSides(bytes) : null;
+  if (!sides) return;
+  const [short, long] = sides.toSorted((a, b) => a - b);
+  if (short + long > 10_000 || long > 20 * short) {
+    throw new TelegramError(400, "Bad Request: PHOTO_INVALID_DIMENSIONS");
+  }
 }
 
 /**
@@ -4987,7 +5023,10 @@ export async function startTestServer({
   ) {
     const named = namedFile(p, value);
     if (named === null) return null;
-    if (Buffer.isBuffer(named)) return registerFile(named, kind, meta);
+    if (Buffer.isBuffer(named)) {
+      requireUploadable(named, kind);
+      return registerFile(named, kind, meta);
+    }
     const held = files.get(named);
     if (held) {
       const heldKind = held.file.kind;
@@ -5433,6 +5472,9 @@ export async function startTestServer({
           400,
           "Bad Request: wrong file_id or the file is temporarily unavailable",
         );
+      }
+      if (held.file.data.length > MAX_DOWNLOAD) {
+        throw new TelegramError(400, "Bad Request: file is too big");
       }
       return {
         file_id: p.file_id,
