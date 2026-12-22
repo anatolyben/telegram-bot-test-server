@@ -178,3 +178,82 @@ export function linkUserId(url) {
   }
   return null;
 }
+
+/** Whether TDLib takes a character past ASCII into a URL. */
+export function isUrlUnicodeSymbol(char) {
+  const code = char.codePointAt(0);
+  if (code >= 0x2000 && code <= 0x206f) {
+    // Zero-width non-joiner and joiner, and dashes.
+    return (
+      code === 0x200c || code === 0x200d || (code >= 0x2010 && code <= 0x2015)
+    );
+  }
+  return !/^\p{Z}$/u.test(char);
+}
+
+/**
+ * The top-level domain of a link's host, "" for an IPv4 address, or null when
+ * no link may have the host (TDLib fix_url): each part but the last has up to
+ * 63 bytes and none ends with "-", the last has two characters or more, and
+ * neither it nor the part before it has a "_".
+ */
+export function linkHostTld(host) {
+  const parts = host.split(".");
+  const tld = parts.pop();
+  if (
+    parts.length === 0 ||
+    tld === "" ||
+    tld.endsWith("-") ||
+    parts.some(
+      (part) =>
+        part === "" || Buffer.byteLength(part) >= 64 || part.endsWith("-"),
+    )
+  ) {
+    return null;
+  }
+  const isOctet = (part) =>
+    /^(?:0|[1-9][0-9]{0,2})$/.test(part) && Number(part) <= 255;
+  if (parts.length === 3 && [...parts, tld].every(isOctet)) return "";
+  if (/^[0-9.]*$/.test(host) || [...tld].length <= 1) return null;
+  const allowed = tld.startsWith("xn--")
+    ? /^xn--[A-Za-z0-9]{2,}$/.test(tld)
+    : !/[_-]/.test(tld);
+  return allowed && !parts.at(-1).includes("_") ? tld : null;
+}
+
+/**
+ * Whether Telegram's server takes a link checkLink let through and rewrote. It
+ * drops others from a text and refuses them on a button. Its rule is not
+ * public: this one gives its answer for each of some 400 links it was sent,
+ * and is close to how TDLib finds links in a text. The host is a domain or an
+ * IPv4 address, without user info. The rest has no space, quote or angle
+ * bracket, but for one at its very end. UNVERIFIED: tg:, ton: and tonsite:
+ * links, some of which Telegram drops too, are all taken here.
+ */
+export function takesLink(url) {
+  if (/^(?:tg|ton|tonsite):/i.test(url)) return true;
+  const { userinfo, host, query } = urlParts(url);
+  const tld = linkHostTld(host);
+  // The part before the top-level domain, which has up to 64 characters.
+  const name = tld ? host.slice(0, -tld.length - 1) : "";
+  if (
+    userinfo ||
+    tld === null ||
+    [...tld.replace(/^xn--/, "")].length > 64 ||
+    name.length > 253
+  ) {
+    return false;
+  }
+  // Characters TDLib's own search for links takes and the server does not.
+  const isLinkSymbol = (char) =>
+    isUrlUnicodeSymbol(char) && !"\u0085\u180e".includes(char);
+  return (
+    host !== "teiegram.org" &&
+    [...host].every((char) =>
+      char < "\u00c0" ? /[.a-z0-9_-]/.test(char) : isLinkSymbol(char),
+    ) &&
+    [...query.replace(/["<>«»]$/, "")].every(
+      (char) => !'"<>«»'.includes(char) && isLinkSymbol(char),
+    )
+  );
+}

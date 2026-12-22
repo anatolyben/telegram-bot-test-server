@@ -484,6 +484,123 @@ describe("messages and buttons", () => {
     ]);
   });
 
+  // Which links Telegram kept when it was sent each of them.
+  it("drops the links Telegram drops", async () => {
+    const { api } = await setup();
+    const kept = async (urls) => {
+      const { result } = await api("sendMessage", {
+        chat_id: GROUP,
+        text: "x ".repeat(urls.length),
+        entities: urls.map((url, at) => ({
+          type: "text_link",
+          offset: 2 * at,
+          length: 1,
+          url,
+        })),
+      });
+      const at = new Set(result.entities?.map(({ offset }) => offset / 2));
+      return urls.filter((url, index) => at.has(index));
+    };
+    const long = (length, char = "a") => char.repeat(length);
+    const hosts = (list) => list.map((host) => `http://${host}/`);
+    const paths = (list) => list.map((path) => `http://example.com${path}`);
+    const taken = [
+      ...hosts(["1.2.3.4", "0.0.0.0", "1.2.3.4:3000", "@example.com"]),
+      ...hosts(["a.bc", "a.12", "a.b1", "1.2.3.ab", "-a.com", "a_b.x.com"]),
+      ...hosts(["a.xn--ab", "пример.рф", "😀.com", "foo.invalid"]),
+      ...hosts([`${long(63)}.com`, `a.${long(64)}`, `a.${long(64, "é")}`]),
+      ...paths(["", "?x", "#x", "/a'b", "/(x", "/x]y", "/[x]{y}|^`", "/é"]),
+      ...paths(['/a"', "/a<", "/a»", "/%zz"]),
+      "tg://resolve?domain=x",
+    ];
+    const dropped = [
+      ...hosts(["user@example.com", "user:pw@example.com", "[::1]"]),
+      ...hosts(["1.2.3", "1.2.33", "999.1.1.1", "01.2.3.44", "1.2.3.4.5"]),
+      ...hosts(["a.b", "a.р", "a.c-m", "a.co_m", "a.com.", "a..com"]),
+      ...hosts(["a-.com", "a_b.com", "a.xn--a", "a~b.com", "a!b.com"]),
+      ...hosts([`${long(64)}.com`, `a.${long(65)}`, `${long(32, "é")}.com`]),
+      ...hosts(["teiegram.org", `${long(300, "a.")}com`]),
+      ...paths(['/a"b', "/a<b>", "/?a=«b", "/#a”b", '/""', "/a\u00a0b"]),
+    ];
+    expect(await kept(taken)).toEqual(taken);
+    expect(await kept(dropped)).toEqual([]);
+  });
+
+  it("checks and rewrites the URL of a given text_link", async () => {
+    const { server, api } = await setup();
+    const ann = await server.createUser();
+    const send = (...entities) =>
+      api("sendMessage", { chat_id: GROUP, text: "abc", entities });
+    const link = (url, offset = 0) => ({
+      type: "text_link",
+      offset,
+      length: 1,
+      url,
+    });
+    for (const [url, kept] of [
+      ["example.com", "http://example.com/"],
+      ["http://EXAMPLE.com/a b", "http://example.com/a%20b"],
+      ["tg:resolve?domain=x", "tg://resolve?domain=x"],
+    ]) {
+      expect((await send(link(url))).result.entities).toEqual([link(kept)]);
+    }
+    const { result } = await send(link(`tg://user?id=${ann}`));
+    expect(result.entities).toMatchObject([
+      { type: "text_mention", offset: 0, length: 1, user: { id: ann } },
+    ]);
+
+    const invalid = (url, reason) =>
+      `entity URL '${url}' is invalid: ${reason}`;
+    for (const [entities, reason] of [
+      [[link("nope")], invalid("nope", "Wrong HTTP URL")],
+      [
+        [link("http://localhost:3000/")],
+        invalid("http://localhost:3000/", "Wrong HTTP URL"),
+      ],
+      [
+        [link("ftp://example.com")],
+        invalid("ftp://example.com", "Unsupported URL protocol"),
+      ],
+      [[link("")], invalid("", "URL host is empty")],
+      [[link(undefined)], `can't parse MessageEntity: Can't find field "url"`],
+      // Before any entity's range.
+      [
+        [{ type: "bold", offset: 9, length: 1 }, link("nope")],
+        invalid("nope", "Wrong HTTP URL"),
+      ],
+    ]) {
+      expect(await send(...entities)).toMatchObject({
+        status: 400,
+        description: `Bad Request: ${reason}`,
+      });
+    }
+  });
+
+  it("leaves the text of a dropped link as if it had none", async () => {
+    const { api } = await setup();
+    const link = (text) => `<a href="http://a.b/">${text}</a>`;
+    const send = async (text) =>
+      (await api("sendMessage", { chat_id: GROUP, text, parse_mode: "HTML" }))
+        .result;
+    expect((await send(`<b>a${link("b")}c</b>`)).entities).toEqual([
+      { type: "bold", offset: 0, length: 3 },
+    ]);
+    const found = await send(link("example.com @telegram"));
+    expect(found.entities).toEqual([
+      { type: "url", offset: 0, length: 11 },
+      { type: "mention", offset: 12, length: 9 },
+    ]);
+    expect(await send(link("x"))).not.toHaveProperty("link_preview_options");
+
+    for (const url of ["http://a.b/", "a.b", "http://[::1]/"]) {
+      const { result } = await api("sendRichMessage", {
+        chat_id: GROUP,
+        rich_message: { markdown: `a [b](${url}) c` },
+      });
+      expect(result.rich_message.blocks[0].text).toBe("a b c");
+    }
+  });
+
   // What Telegram answered, recorded by test/live.test.js's calls.
   it("checks and rewrites a button's URL as Telegram does", async () => {
     const { server, api } = await setup();
@@ -540,8 +657,16 @@ describe("messages and buttons", () => {
         "link to a user can't be used in login URL buttons",
       ],
       [{ url: "tg://user?id=1" }, "BUTTON_USER_INVALID"],
-      // Telegram takes an IPv4 address, but no IPv6 one.
+      // Telegram takes an IPv4 address, but no IPv6 one, and only a domain
+      // that could be one, without user info.
       ...[
+        { url: "http://user@example.com/" },
+        { url: "http://a.b/" },
+        { url: "http://1.2.3/" },
+        { url: "http://999.1.1.1/" },
+        { url: "http://a_b.com/" },
+        { url: 'http://example.com/a"b' },
+        { web_app: { url: "https://a.b/" } },
         { url: "http://[::1]:3000" },
         { url: "[2606:4700:4700::1111]" },
         { web_app: { url: "https://[::1]/" } },

@@ -6,7 +6,13 @@
  * in docs/telegram-behavior.md.
  */
 
-import { checkLink, linkUserId } from "./links.js";
+import {
+  checkLink,
+  isUrlUnicodeSymbol,
+  linkHostTld,
+  linkUserId,
+  takesLink,
+} from "./links.js";
 
 export class FormattingError extends Error {}
 
@@ -193,6 +199,22 @@ function linkEntities(url, offset, length) {
   return checked.error
     ? []
     : [{ type: "text_link", offset, length, url: checked.url }];
+}
+
+/**
+ * The entities an explicit text_link makes, as linkEntities, but a URL TDLib
+ * does not take fails, before any entity's range is checked
+ * (get_message_entities).
+ */
+function givenLink({ url, offset, length }) {
+  const link = cleanInput(url);
+  const { error } = checkLink(link);
+  if (error && linkUserId(link) === null) {
+    throw new FormattingError(
+      `Bad Request: entity URL '${link}' is invalid: ${error}`,
+    );
+  }
+  return linkEntities(link, offset, length);
 }
 
 /**
@@ -837,6 +859,11 @@ function givenEntity(entity, keep) {
       : null;
   }
   if (!GIVEN_TYPES.has(type)) refuse("Unsupported type specified");
+  if (type === "text_link") {
+    const url = string("url");
+    if (url === undefined) refuse(`Can't find field "url"`);
+    return { ...entity, url };
+  }
   if (type !== "date_time") return { ...entity };
   const time = entity.unix_time;
   if (time === undefined) refuse(`Can't find field "unix_time"`);
@@ -887,11 +914,21 @@ export function formatText(text, { parseMode, entities, user, keep } = {}) {
   } else {
     parsed = {
       text,
-      entities: Array.isArray(entities) ? givenEntities(entities, keep) : [],
+      entities: (Array.isArray(entities)
+        ? givenEntities(entities, keep)
+        : []
+      ).flatMap((entity) =>
+        entity.type === "text_link" ? givenLink(entity) : [entity],
+      ),
     };
   }
   validateRanges(parsed.text, parsed.entities);
-  const trimmed = cleanAndTrim(parsed.text, normalizeEntities(parsed.entities));
+  // A link Telegram's server does not take leaves the text as if it had never
+  // been there: styles around it stay whole, and a mention in it is found.
+  const kept = parsed.entities.filter(
+    ({ type, url }) => type !== "text_link" || takesLink(url),
+  );
+  const trimmed = cleanAndTrim(parsed.text, normalizeEntities(kept));
   // Automatically found entities can coexist with styles, but not continuous
   // entities such as code, pre or an explicit text link.
   const detected = findEntities(trimmed.text).filter((candidate) =>
@@ -1022,17 +1059,6 @@ function isHashtagLetter(char) {
     (code >= 0xd80 && code <= 0xdff) ||
     /^[\p{L}\p{Nd}]$/u.test(char)
   );
-}
-
-function isUrlUnicodeSymbol(char) {
-  const code = char.codePointAt(0);
-  if (code >= 0x2000 && code <= 0x206f) {
-    // Zero-width non-joiner and joiner, and dashes.
-    return (
-      code === 0x200c || code === 0x200d || (code >= 0x2010 && code <= 0x2015)
-    );
-  }
-  return !/^\p{Z}$/u.test(char);
 }
 
 const isUrlPathSymbol = (char) =>
@@ -1345,26 +1371,11 @@ function urlLength(url) {
     pathLength--;
   const length = url.length - (path.length - pathLength);
 
-  const parts = domain.split(".");
-  if (
-    parts.some(
-      (part) => part === "" || utf8Length(part) >= 64 || part.endsWith("-"),
-    ) ||
-    parts.length === 1
-  )
-    return 0;
-  const isOctet = (part) =>
-    /^(?:0|[1-9][0-9]{0,2})$/.test(part) && Number(part) <= 255;
-  if (parts.length === 4 && parts.every(isOctet)) return length;
-  if (/^[0-9.]*$/.test(domain)) return 0;
-  const tld = parts.at(-1);
-  if ([...tld].length <= 1) return 0;
-  if (tld.startsWith("xn--")) {
-    if (tld.length <= 5 || !/^[A-Za-z0-9]+$/.test(tld.slice(4))) return 0;
-  } else if (/[_-]/.test(tld) || (!hasProtocol && !isCommonTld(tld))) {
-    return 0;
-  }
-  return parts.at(-2).includes("_") ? 0 : length;
+  const tld = linkHostTld(domain);
+  if (tld === null || utf8Length(tld) >= 64) return 0;
+  return tld === "" || hasProtocol || tld.startsWith("xn--") || isCommonTld(tld)
+    ? length
+    : 0;
 }
 
 function isCommonTld(tld) {
