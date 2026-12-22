@@ -14,6 +14,7 @@ import {
   givenDateTimeFormat,
   isEmailAddress,
 } from "./formatting.js";
+import { takesLink } from "./links.js";
 
 /** What Telegram refuses, in its words, without "Bad Request: ". */
 export class RichMessageError extends Error {}
@@ -192,8 +193,9 @@ function trimmed(text) {
 // ── Links ───────────────────────────────────────────────────────────────────
 
 /**
- * What a link's target makes of its text: a node without its text, or null
- * when Telegram takes it for no link. A bare host gets a slash. UNVERIFIED:
+ * What a link's target makes of its text: a node without its text, an empty
+ * one when Telegram drops the link and keeps its text, or null when it takes
+ * it for no link. A bare host gets a slash. UNVERIFIED:
  * which schemes besides these Telegram keeps, and what it does with a target
  * that has a dot but no scheme (http:// is added, as TDLib's
  * LinkManager::get_checked_link adds it for text links).
@@ -217,17 +219,15 @@ function linkNode(target, user) {
   }
   if (/^(?:tg|ton|tonsite):/i.test(target)) return { type: "url", url: target };
   const web = /^(?:(https?):\/\/)?([^\s/?#]+)([^\s]*)$/i.exec(target);
-  if (!web || !(web[1] || /^[^:@]+\.[^:.@]{2,}(?::\d+)?$/.test(web[2]))) {
+  if (!web || !(web[1] || /^[^:@]+\.[^:.@]+(?::\d+)?$/.test(web[2]))) {
     return null;
   }
   const rest = web[3].startsWith("/") ? web[3] : `/${web[3]}`;
-  return {
-    type: "url",
-    url: `${(web[1] ?? "http").toLowerCase()}://${web[2].toLowerCase()}${rest}`,
-  };
+  const url = `${(web[1] ?? "http").toLowerCase()}://${web[2].toLowerCase()}${rest}`;
+  return takesLink(url) ? { type: "url", url } : {};
 }
 
-/** A node around a text; a link to nobody known leaves the text. */
+/** A node around a text; a link Telegram drops leaves the text. */
 const linked = (node, text) => (node.type ? wrap(node, text) : text);
 
 /**

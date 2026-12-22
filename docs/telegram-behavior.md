@@ -911,10 +911,11 @@ A button's URL is checked and rewritten as TDLib does it: `example.com` comes ba
 `http://example.com/`, and a host without a dot, `http://localhost:3000` included, fails with
 `inline keyboard button URL 'http://localhost:3000' is invalid: Wrong HTTP URL`. `web_app` and
 `login_url` take only HTTPS links. A `tg://user?id=` link to a user this server does not know fails
-with `BUTTON_USER_INVALID`, and a link to an IPv6 address, such as `http://[::1]:3000`, with
-`BUTTON_URL_INVALID`; an IPv4 address, `http://127.0.0.1:3000` included, is allowed. The URLs are
-checked once the chat, and a reply's or an edit's message, are found, and before the text's length;
-the user and the IPv6 address only after that, with the length of `callback_data`.
+with `BUTTON_USER_INVALID`, and a link [Telegram does not take](#links-telegram-does-not-take), such
+as `http://[::1]:3000`, with `BUTTON_URL_INVALID`; an IPv4 address, `http://127.0.0.1:3000`
+included, is allowed. The URLs are checked once the chat, and a reply's or an edit's message, are
+found, and before the text's length; the user and what Telegram takes only after that, with the
+length of `callback_data`.
 
 Telegram also refuses a `login_url` whose domain is not the one linked to the bot in BotFather, with
 `BOT_DOMAIN_INVALID`. A bot has no such domain here, so any HTTPS link passes, and a bot whose
@@ -1029,6 +1030,26 @@ A link in `parse_mode` text comes back as Telegram rewrites it: `https://example
 `https://example.com/` and `example.com` as `http://example.com/`. A URL Telegram does not take,
 such as one whose host has no dot, leaves the text without a link, where explicit `entities` fail. A
 link without a URL, `<a>example.com</a>` or `[example.com]`, links to its text.
+
+#### Links Telegram does not take
+
+Telegram's server drops some links TDLib lets through, from `parse_mode` text, explicit `entities`,
+captions and rich messages alike, without an error. The text stays as if the link had never been
+there: a style around it is not split, and an `@username` in it becomes a mention. A button with
+such a link is refused. Telegram does not publish the rule; this one gives its answer for some 470
+links it was sent:
+
+- The host is an IPv4 address, or a domain whose last part has 2 to 64 characters and no `-` or `_`
+  (`xn--` aside). So `a.b`, `1.2.3`, `999.1.1.1` and IPv6 addresses are dropped, and `a.bc` is kept.
+- The other parts have up to 63 bytes, do not end with `-`, and hold letters, digits, `-` and most
+  non-ASCII characters. A `_` may only be before the last two parts.
+- There is no user info: `http://user@example.com/` is dropped.
+- The rest has no space other than an ASCII one, and none of `"`, `<`, `>`, `«`, `»`, curly quotes
+  and `…`, but one of the first five may end it.
+
+Not modeled: Telegram drops some `tg:` and `tonsite:` links too, refuses such a URL in
+`link_preview_options` with `WEBPAGE_URL_INVALID`, and refuses one on a reply keyboard's `web_app`
+button.
 
 The tests cover malformed markup, crossed Markdown delimiters, invalid entity ranges
 (including surrogate-pair boundaries), style splitting around code, and overlapping blockquote

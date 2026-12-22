@@ -222,6 +222,41 @@ const SCENARIOS = {
       for (const text of texts) await call("sendMessage", { text, parse_mode });
     }
   },
+  "links Telegram drops": async (call) => {
+    const hosts = ["a.b", "1.2.3", "[::1]", "user@example.com", "a_b.com"];
+    const paths = ['a"b', 'a"', "a<b", "a b", "a«b", "(x]"];
+    const urls = [
+      ...[...hosts, "1.2.3.4", "a.bc", "a.12"].map((host) => `http://${host}/`),
+      ...paths.map((path) => `http://example.com/${path}`),
+    ];
+    await call("sendMessage", {
+      text: "x ".repeat(urls.length),
+      entities: urls.map((url, at) => ({
+        type: "text_link",
+        offset: 2 * at,
+        length: 1,
+        url,
+      })),
+      // Which link has the preview is another matter.
+      link_preview_options: { is_disabled: true },
+    });
+    for (const url of ["EXAMPLE.com/a b", "http://localhost/", undefined]) {
+      await call("sendMessage", {
+        text: "x",
+        entities: [{ type: "text_link", offset: 0, length: 1, url }],
+      });
+    }
+    const link = (text) => `<a href="http://a.b/">${text}</a>`;
+    await call("sendMessage", {
+      text: `<b>a${link("b")}c</b> ${link("x <i>y</i>")} ${link("example.com @telegram")}`,
+      parse_mode: "HTML",
+    });
+    for (const url of ["http://a.b/", "a.b", "http://1.2.3.4/"]) {
+      await call("sendRichMessage", {
+        rich_message: { markdown: `a **[b](${url}) c**` },
+      });
+    }
+  },
   "entities found in plain text": async (call) => {
     await call("sendMessage", {
       text: "/start @telegram #tag $USD me@example.com example.com",
@@ -281,6 +316,9 @@ const SCENARIOS = {
       "tg://user?id=1",
       "http://127.0.0.1:3000",
       "http://[::1]:3000",
+      "http://user@example.com/",
+      "http://a.b/",
+      "http://1.2.3/",
     ].map((url) => ({ url }));
     const apps = [
       "https://example.com",

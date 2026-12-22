@@ -37,6 +37,7 @@ import {
   checkHttpsLink,
   checkLink,
   linkUserId,
+  takesLink,
   unparsableUrl,
   urlParts,
 } from "./links.js";
@@ -7555,9 +7556,10 @@ export async function startTestServer({
 
   /**
    * callback_data is 1-64 bytes (https://core.telegram.org/bots/api#inlinekeyboardbutton),
-   * a tg://user?id= button names a user there is, and no button links to an
-   * IPv6 address. Telegram's servers, not the Bot API server, refuse others, so
-   * this comes after the chat and message checks, as the message is stored.
+   * a tg://user?id= button names a user there is, and a link is one Telegram
+   * takes (takesLink). Telegram's servers, not the Bot API server, refuse
+   * others, so this comes after the chat and message checks, as the message is
+   * stored.
    */
   function requireButtonData(markup) {
     for (const button of markup?.inline_keyboard.flat() ?? []) {
@@ -7571,7 +7573,7 @@ export async function startTestServer({
       if (["url", "web_app", "login_url"].includes(action)) {
         const url = action === "url" ? button.url : button[action]?.url;
         const link = checkLink(String(url)).url;
-        if (link && urlParts(link).ipv6) {
+        if (link && !takesLink(link)) {
           throw new TelegramError(400, "Bad Request: BUTTON_URL_INVALID");
         }
       }
