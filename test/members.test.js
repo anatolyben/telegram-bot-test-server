@@ -2,12 +2,14 @@ import http from "node:http";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { startTestServer } from "../src/index.js";
+import { png } from "./fixtures/png.js";
 
 const TOKEN = "123456:TEST-TOKEN";
 const GUARD_TOKEN = "777777:GUARD-TOKEN";
 const GROUP = -1001000000001;
 const OWNER = 5000000001;
 const BYTES = Buffer.from("fake-media-bytes");
+const IMAGE = png(8, 8);
 
 const cleanups = [];
 afterEach(async () => {
@@ -720,10 +722,6 @@ describe("more send methods", () => {
 
   it("gives a photo its image's size, at most Telegram's 2560x2560", async () => {
     const { fake, upload, member } = await setup();
-    const png = Buffer.from(
-      "89504e470d0a1a0a0000000d4948445200000002000000030806000000",
-      "hex",
-    );
     const jpeg = Buffer.from(
       "ffd8ffe000104a46494600010100000100010000ffc00011080bb80fa003012200021101031101ffd9",
       "hex",
@@ -739,8 +737,12 @@ describe("more send methods", () => {
 
     expect(
       sizeOf(
-        (await upload("sendPhoto", { chat_id: String(GROUP), photo: png }))
-          .result.photo,
+        (
+          await upload("sendPhoto", {
+            chat_id: String(GROUP),
+            photo: png(2, 3),
+          })
+        ).result.photo,
       ),
     ).toEqual({ width: 2, height: 3 });
     expect(sizeOf(await posted(jpeg))).toEqual({ width: 2560, height: 1920 });
@@ -769,7 +771,7 @@ describe("more send methods", () => {
         { type: "photo", media: "attach://one", caption: "first" },
         { type: "video", media: "attach://two" },
       ],
-      one: BYTES,
+      one: IMAGE,
       two: BYTES,
     });
     expect(sent.result).toHaveLength(2);
@@ -804,7 +806,7 @@ describe("more send methods", () => {
         await upload("sendMediaGroup", {
           chat_id: String(GROUP),
           ...(media ? { media } : {}),
-          one: BYTES,
+          one: IMAGE,
         }),
       ).toMatchObject({ status: 400, description });
     }
@@ -812,7 +814,7 @@ describe("more send methods", () => {
     const single = await upload("sendMediaGroup", {
       chat_id: String(GROUP),
       media: [photo],
-      one: BYTES,
+      one: IMAGE,
     });
     expect(single.result).toHaveLength(1);
     expect(single.result[0].photo).toEqual(expect.any(Array));
@@ -830,7 +832,7 @@ describe("more send methods", () => {
       upload("sendMediaGroup", {
         chat_id: String(chatId),
         media: [photo, item],
-        one: BYTES,
+        one: IMAGE,
       });
 
     for (const [item, reason] of [
@@ -867,7 +869,7 @@ describe("more send methods", () => {
         { type: "photo", media: "attach://still" },
       ],
       motion: BYTES,
-      still: BYTES,
+      still: IMAGE,
     });
 
     expect(sent.result).toHaveLength(2);
@@ -890,8 +892,8 @@ describe("more send methods", () => {
         { type: "photo", media: "attach://one" },
         { type: "photo", media: "attach://two" },
       ],
-      one: BYTES,
-      two: BYTES,
+      one: IMAGE,
+      two: IMAGE,
       reply_parameters: { message_id: asked },
     });
 
@@ -2492,20 +2494,21 @@ describe("files members post again", () => {
     const other = await fake.createUser();
     await fake.join(GROUP, other);
     const first = await fake.post(GROUP, member, { photo: BYTES });
-    const [photo] = (await fake.getMessage(GROUP, first)).message.photo;
+    const { photo } = (await fake.getMessage(GROUP, first)).message;
 
+    // Any size's file_id is the whole photo's.
     const again = await fake.post(GROUP, other, {
-      fileId: photo.file_id,
+      fileId: photo[0].file_id,
       caption: "seen this?",
     });
     expect((await fake.getMessage(GROUP, again)).message).toMatchObject({
-      photo: [photo],
+      photo,
       caption: "seen this?",
     });
     const fresh = await fake.post(GROUP, member, { photo: BYTES });
     expect(
-      (await fake.getMessage(GROUP, fresh)).message.photo[0].file_unique_id,
-    ).not.toBe(photo.file_unique_id);
+      (await fake.getMessage(GROUP, fresh)).message.photo.at(-1).file_unique_id,
+    ).not.toBe(photo.at(-1).file_unique_id);
 
     // A file the bot sent keeps its name and kind when a member posts it.
     const sent = await upload("sendDocument", {
@@ -2542,7 +2545,7 @@ describe("files members post again", () => {
           },
         ],
         motion: Buffer.from("motion"),
-        still: BYTES,
+        still: IMAGE,
       })
     ).result;
     const moving = await fake.post(GROUP, other, {
@@ -2665,7 +2668,7 @@ describe("control routes for what members post", () => {
       { type: "phone_number", offset: 5, length: 11 },
     ]);
     expect(messages[5]).toMatchObject({
-      photo: [{ file_id }],
+      photo: expect.arrayContaining([expect.objectContaining({ file_id })]),
       caption_entities: [{ type: "phone_number", offset: 0, length: 11 }],
     });
     const direct = await control(`users/${member}/dm`, {

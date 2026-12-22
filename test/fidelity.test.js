@@ -3,6 +3,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { startTestServer } from "../src/index.js";
+import { png } from "./fixtures/png.js";
 
 const TOKEN = "123456:TEST";
 const BOT = 123456;
@@ -457,6 +458,125 @@ describe("messages and buttons", () => {
     ).toMatchObject(badData);
   });
 
+  // What Telegram answered, recorded by test/live.test.js's calls.
+  it("answers getMe with every field Telegram gives, in its order", async () => {
+    const { api } = await setup();
+    const { result } = await api("getMe");
+    expect(result.active_usernames).toEqual([result.username]);
+    expect(Object.keys(result)).toEqual([
+      "id",
+      "is_bot",
+      "first_name",
+      "username",
+      "active_usernames",
+      "can_join_groups",
+      "can_read_all_group_messages",
+      "supports_inline_queries",
+      "needs_inline_query_location",
+      "supports_guest_queries",
+      "can_connect_to_business",
+      "has_main_web_app",
+      "has_topics_enabled",
+      "has_topic_sidebar",
+      "allows_users_to_create_topics",
+      "can_manage_bots",
+      "supports_join_request_queries",
+    ]);
+  });
+
+  // What Telegram answered, recorded by test/live.test.js's calls.
+  it("checks and rewrites a button's URL as Telegram does", async () => {
+    const { server, api } = await setup();
+    const ann = await server.createUser();
+    const send = (button, more) =>
+      api("sendMessage", {
+        chat_id: GROUP,
+        text: "x",
+        reply_markup: { inline_keyboard: [[{ text: "Go", ...button }]] },
+        ...more,
+      });
+    for (const [button, kept] of [
+      [{ url: "example.com" }, { url: "http://example.com/" }],
+      [{ url: "http://127.0.0.1/" }, { url: "http://127.0.0.1/" }],
+      [{ url: "tg:resolve?domain=x" }, { url: "tg://resolve?domain=x" }],
+      [{ url: `tg://user?id=${ann}` }, { url: `tg://user?id=${ann}` }],
+      [
+        { web_app: { url: "https://example.com" } },
+        { web_app: { url: "https://example.com/" } },
+      ],
+    ]) {
+      const { result } = await send(button);
+      expect(result.reply_markup.inline_keyboard).toEqual([
+        [{ text: "Go", ...kept }],
+      ]);
+    }
+
+    const before = await server.getMessages(GROUP);
+    const invalid = (what, url, reason) =>
+      `inline keyboard button ${what}URL '${url}' is invalid: ${reason}`;
+    const https = "Only HTTPS links are allowed";
+    for (const [button, reason] of [
+      ...[
+        ["localhost", "Wrong HTTP URL"],
+        ["http://localhost:3000", "Wrong HTTP URL"],
+        ["https://nope/", "Wrong HTTP URL"],
+        ["ftp://example.com", "Unsupported URL protocol"],
+        ["not a url", "Disallowed character in URL host"],
+      ].map(([url, why]) => [{ url }, invalid("", url, why)]),
+      ...[
+        ["http://example.com", https],
+        ["tg://resolve?domain=x", https],
+        ["https://localhost", "Wrong HTTP URL"],
+      ].map(([url, why]) => [
+        { web_app: { url } },
+        invalid("Web App ", url, why),
+      ]),
+      [
+        { login_url: { url: "http://example.com" } },
+        invalid("login ", "http://example.com", https),
+      ],
+      [
+        { login_url: { url: `tg://user?id=${ann}` } },
+        "link to a user can't be used in login URL buttons",
+      ],
+      [{ url: "tg://user?id=1" }, "BUTTON_USER_INVALID"],
+    ]) {
+      expect(await send(button)).toMatchObject({
+        status: 400,
+        description: `Bad Request: ${reason}`,
+      });
+    }
+
+    // After the chat and reply are found, before the text's length.
+    const wrong = `Bad Request: ${invalid("", "nope", "Wrong HTTP URL")}`;
+    const missing = 2 ** 31 - 1;
+    for (const [more, description] of [
+      [{ chat_id: 1 }, "Bad Request: chat not found"],
+      [
+        { reply_parameters: { message_id: missing } },
+        "Bad Request: message to be replied not found",
+      ],
+      [{ text: "x".repeat(4097) }, wrong],
+      [{ text: " " }, wrong],
+    ]) {
+      expect((await send({ url: "nope" }, more)).description).toBe(description);
+    }
+    expect(await server.getMessages(GROUP)).toEqual(before);
+
+    const { result } = await send({ callback_data: "go" });
+    const edit = (method, more) =>
+      api(method, {
+        chat_id: GROUP,
+        message_id: result.message_id,
+        reply_markup: { inline_keyboard: [[{ text: "Go", url: "nope" }]] },
+        ...more,
+      });
+    expect((await edit("editMessageReplyMarkup")).description).toBe(wrong);
+    expect(
+      (await edit("editMessageText", { text: "x".repeat(4097) })).description,
+    ).toBe(wrong);
+  });
+
   it("keeps only the action Telegram reads from a button that sets several", async () => {
     const { server, api, member } = await setup();
     const ann = await member();
@@ -483,7 +603,7 @@ describe("messages and buttons", () => {
 
     expect(sent.reply_markup).toEqual({
       inline_keyboard: [
-        [{ text: "Site", style: "primary", url: "https://example.com" }],
+        [{ text: "Site", style: "primary", url: "https://example.com/" }],
       ],
     });
     await expect(
@@ -2117,5 +2237,380 @@ it("keeps promotion and unbanning to supergroups and channels, and needs an admi
   ).toMatchObject({
     status: 400,
     description: "Bad Request: CHAT_ADMIN_REQUIRED",
+  });
+});
+
+// Each expected answer is Telegram's own, recorded with test/live.test.js.
+describe("answers recorded in a private chat", () => {
+  async function privateSetup() {
+    const { server, api } = await setup();
+    const ann = await server.createUser({ username: "ann_test" });
+    await server.sendDirectMessage(ann, "/start");
+    const call = (method, params) => api(method, { chat_id: ann, ...params });
+    const upload = async (method, params, files) => {
+      const form = new FormData();
+      const fields = { chat_id: ann, ...params };
+      for (const [name, value] of Object.entries(fields)) {
+        form.append(
+          name,
+          typeof value === "object" ? JSON.stringify(value) : String(value),
+        );
+      }
+      for (const [name, [bytes, fileName]] of Object.entries(files)) {
+        form.append(name, new Blob([bytes]), fileName);
+      }
+      const response = await fetch(`${server.origin}/bot${TOKEN}/${method}`, {
+        method: "POST",
+        body: form,
+      });
+      return response.json();
+    };
+    return { server, ann, call, upload };
+  }
+
+  const image = (width, height) => [png(width, height), "a.png"];
+  const sizes = ({ photo }) =>
+    photo.map(({ width, height }) => `${width}x${height}`).join(" ");
+
+  it("gives a photo in every size Telegram makes", async () => {
+    const { upload } = await privateSetup();
+    for (const [side, other, expected] of [
+      [1, 1, "1x1"],
+      [50, 90, "50x90"],
+      [91, 91, "90x90 91x91"],
+      [96, 90, "90x84 96x90"],
+      [320, 320, "90x90 320x320"],
+      [321, 200, "90x56 320x199 321x200"],
+      [333, 777, "39x90 137x320 333x777"],
+      [900, 675, "90x67 320x240 800x600 900x675"],
+      [801, 333, "90x37 320x133 800x333 801x333"],
+      [1000, 1001, "90x90 320x320 799x800 1000x1001"],
+      [100, 2000, "4x90 16x320 40x800 64x1280 100x2000"],
+      [1281, 720, "90x51 320x180 800x449 1280x719 1281x720"],
+      [2561, 1441, "90x51 320x180 800x450 1280x720 2560x1440"],
+      [3000, 2000, "90x60 320x213 800x533 1280x853 2560x1707"],
+    ]) {
+      const sent = await upload("sendPhoto", {}, { photo: image(side, other) });
+      expect(sizes(sent.result)).toBe(expected);
+    }
+  });
+
+  it("sends the whole photo again by the file_id of any size", async () => {
+    const { server, call, upload } = await privateSetup();
+    const { result } = await upload(
+      "sendPhoto",
+      {},
+      { photo: image(200, 100) },
+    );
+    const [small, whole] = result.photo;
+    expect(small.file_unique_id).not.toBe(whole.file_unique_id);
+    expect(small.file_size).toBeLessThan(whole.file_size);
+    expect(
+      (await call("sendPhoto", { photo: small.file_id })).result.photo,
+    ).toEqual(result.photo);
+
+    const file = (await call("getFile", { file_id: small.file_id })).result;
+    expect(file).toMatchObject({
+      file_unique_id: small.file_unique_id,
+      file_size: small.file_size,
+      file_path: expect.stringMatching(/^photos\/.+\.jpg$/),
+    });
+    const download = await fetch(
+      `${server.origin}/file/bot${TOKEN}/${file.file_path}`,
+    );
+    expect(download.status).toBe(200);
+  });
+
+  it("keeps a photo's spoiler and the place of its caption", async () => {
+    const { ann, call, upload } = await privateSetup();
+    const flags = { show_caption_above_media: true, has_spoiler: true };
+    const { result } = await upload(
+      "sendPhoto",
+      { caption: "one", ...flags },
+      { photo: image(200, 100) },
+    );
+    const { message_id } = result;
+    const shown = {
+      show_caption_above_media: true,
+      has_media_spoiler: true,
+    };
+    expect(result).toMatchObject(shown);
+    const from = { from_chat_id: ann, message_id };
+    expect((await call("forwardMessage", from)).result).toMatchObject(shown);
+
+    // An edited caption goes below again unless the edit says otherwise.
+    const edited = (
+      await call("editMessageCaption", { message_id, caption: "two" })
+    ).result;
+    expect(edited).not.toHaveProperty("show_caption_above_media");
+    expect(edited.has_media_spoiler).toBe(true);
+    const replaced = await call("editMessageMedia", {
+      message_id,
+      media: { type: "photo", media: result.photo[0].file_id },
+    });
+    expect(replaced.result).not.toHaveProperty("has_media_spoiler");
+
+    // Without a caption there is nothing to place, and a document has neither.
+    const bare = await upload("sendPhoto", flags, { photo: image(200, 100) });
+    expect(bare.result).not.toHaveProperty("show_caption_above_media");
+    const document = await upload(
+      "sendDocument",
+      { caption: "one", ...flags },
+      { document: [Buffer.from("x"), "a.txt"] },
+    );
+    for (const field of Object.keys(shown)) {
+      expect(document.result).not.toHaveProperty(field);
+    }
+  });
+
+  it("refuses a photo that is no image Telegram takes", async () => {
+    const { call, upload } = await privateSetup();
+    const whole = png(120, 80);
+    const failed = "IMAGE_PROCESS_FAILED";
+    const send = async (bytes, params) =>
+      (await upload("sendPhoto", params, { photo: [bytes, "a.jpg"] }))
+        .description ?? "sent";
+    const box = (brand) => Buffer.from(`\0\0\0\x18ftyp${brand}\0\0\0\0`);
+    const bmp = Buffer.alloc(54);
+    bmp.write("BM", "latin1");
+    bmp.writeInt32LE(120, 18);
+    bmp.writeInt32LE(-80, 22);
+    for (const [name, bytes, taken] of [
+      ["text", Buffer.from("hello"), false],
+      ["one byte", Buffer.from("x"), false],
+      ["PDF", Buffer.from("%PDF-1.4\n%%EOF"), false],
+      ["TIFF", Buffer.from("II*\0\b\0\0\0"), false],
+      ["HEIC", box("heic"), false],
+      ["AVIF", box("avif"), false],
+      ["PNG's header", whole.subarray(0, 33), false],
+      ["PNG without its end", whole.subarray(0, -12), false],
+      ["JPEG without a size", Buffer.from("ffd8ffe00004", "hex"), false],
+      ["PNG", whole, true],
+      ["BMP", bmp, true],
+      [
+        "WebP",
+        Buffer.from(
+          "UklGRiQAAABXRUJQVlA4IBgAAAAwAQCdASoBAAEAAgA0JaQAA3AA/vuUAAA=",
+          "base64",
+        ),
+        true,
+      ],
+      ["MP4", box("isom"), true],
+    ]) {
+      expect(await send(bytes), name).toBe(
+        taken ? "sent" : `Bad Request: ${failed}`,
+      );
+    }
+    const small = await upload("sendPhoto", {}, { photo: [bmp, "a.bmp"] });
+    expect(sizes(small.result)).toBe("90x60 120x80");
+
+    // Telegram's server sees the file last, and an album names the item.
+    const bad = [Buffer.from("hello"), "a.png"];
+    expect(await send(bad[0], { caption: "x".repeat(1025) })).toBe(
+      "Bad Request: message caption is too long",
+    );
+    const album = async (...files) => {
+      const media = files.map((_, index) => ({
+        type: "photo",
+        media: `attach://file${index}`,
+      }));
+      const named = files.map((file, index) => [`file${index}`, file]);
+      return upload("sendMediaGroup", { media }, Object.fromEntries(named));
+    };
+    const item = (number, error) =>
+      `Bad Request: failed to send message #${number} with the error message "${error}"`;
+    for (const [files, description] of [
+      [[bad], item(1, failed)],
+      [[bad, bad], item(1, failed)],
+      [[image(100, 60), bad], item(2, failed)],
+      [[image(100, 60), image(100, 2100)], item(2, "PHOTO_INVALID_DIMENSIONS")],
+    ]) {
+      expect((await album(...files)).description).toBe(description);
+    }
+    const media = { type: "photo", media: "attach://a" };
+    const poll = { question: "Q?", options: [{ text: "a" }, { text: "b" }] };
+    const sent = await call("sendMessage", { text: "x" });
+    const { message_id } = sent.result;
+    for (const [method, params] of [
+      ["sendPoll", { ...poll, media }],
+      ["editMessageMedia", { message_id, media }],
+    ]) {
+      expect(await upload(method, params, { a: bad })).toMatchObject({
+        error_code: 400,
+        description: `Bad Request: ${failed}`,
+      });
+    }
+  });
+
+  it("refuses an empty file, and keeps a file name's extension", async () => {
+    const { call, upload } = await privateSetup();
+    expect(
+      await upload("sendDocument", {}, { document: [Buffer.alloc(0), "a"] }),
+    ).toMatchObject({
+      error_code: 400,
+      description: "Bad Request: file must be non-empty",
+    });
+    for (const [name, extension] of [
+      ["a.PDF", ".PDF"],
+      ["a.tar.gz", ".gz"],
+      ["x.t-x", ".t-x"],
+      ["noext", ""],
+    ]) {
+      const document = [Buffer.from("hello"), name];
+      const { result } = await upload("sendDocument", {}, { document });
+      const { file_id } = result.document;
+      expect((await call("getFile", { file_id })).result.file_path).toBe(
+        `documents/${file_id}${extension}`,
+      );
+    }
+  });
+
+  it("answers the methods for groups and channels", async () => {
+    const { ann, call, upload } = await privateSetup();
+    const user = { user_id: ann };
+    const link = { invite_link: "https://t.me/+nope" };
+    const supergroups =
+      "method is available only in supergroup and channel chats";
+    const invites = "can't invite members to a private chat";
+    const requests = "the chat can't have join requests";
+    for (const [method, params, reason] of [
+      ["banChatMember", user, "can't ban members in private chats"],
+      ["unbanChatMember", user, supergroups],
+      [
+        "restrictChatMember",
+        { ...user, permissions: {} },
+        "method is available only in supergroups",
+      ],
+      ["promoteChatMember", user, supergroups],
+      [
+        "setChatAdministratorCustomTitle",
+        { ...user, custom_title: "x" },
+        "method is available only in groups and supergroups",
+      ],
+      [
+        "setChatPermissions",
+        { permissions: {} },
+        "can't change private chat permissions",
+      ],
+      ["createChatInviteLink", {}, invites],
+      ["exportChatInviteLink", {}, invites],
+      ["editChatInviteLink", link, invites],
+      ["revokeChatInviteLink", link, invites],
+      ["approveChatJoinRequest", user, requests],
+      ["declineChatJoinRequest", user, requests],
+      ["setChatTitle", { title: "x" }, "can't change private chat title"],
+      ["setChatTitle", { title: "" }, "title must be non-empty"],
+      [
+        "setChatDescription",
+        { description: "x" },
+        "can't change private chat description",
+      ],
+      ["deleteChatPhoto", {}, "can't change private chat photo"],
+      ["leaveChat", {}, "chat member status can't be changed in private chats"],
+      [
+        "getChatAdministrators",
+        {},
+        "there are no administrators in the private chat",
+      ],
+      ["getChatMember", { user_id: 1 }, "member not found"],
+    ]) {
+      expect(await call(method, params), method).toMatchObject({
+        status: 400,
+        description: `Bad Request: ${reason}`,
+      });
+    }
+    expect(
+      await upload("setChatPhoto", {}, { photo: image(200, 200) }),
+    ).toMatchObject({
+      description: "Bad Request: can't change private chat photo",
+    });
+    expect((await call("getChatMemberCount")).result).toBe(2);
+    for (const user_id of [ann, BOT]) {
+      expect((await call("getChatMember", { user_id })).result).toEqual({
+        user: expect.objectContaining({ id: user_id }),
+        status: "member",
+      });
+    }
+    // A chat the bot does not know is still not found.
+    expect(
+      (await call("banChatMember", { chat_id: 1, ...user })).description,
+    ).toBe("Bad Request: chat not found");
+  });
+
+  it("describes the person in getChat", async () => {
+    const { ann, call } = await privateSetup();
+    expect((await call("getChat")).result).toMatchObject({
+      username: "ann_test",
+      active_usernames: ["ann_test"],
+      can_send_gift: true,
+      accent_color_id: ann % 7,
+      accepted_gift_types: {
+        unlimited_gifts: true,
+        limited_gifts: true,
+        unique_gifts: true,
+        premium_subscription: true,
+        gifts_from_channels: true,
+      },
+    });
+  });
+
+  it("keeps a location's accuracy, and sends a venue without a name", async () => {
+    const { call } = await privateSetup();
+    const point = { latitude: 1, longitude: 2 };
+    for (const [horizontal_accuracy, kept] of [
+      [12.5, { horizontal_accuracy: 13 }],
+      [0.2, { horizontal_accuracy: 1 }],
+      [2000, { horizontal_accuracy: 1500 }],
+      [-3, {}],
+    ]) {
+      const sent = await call("sendLocation", {
+        ...point,
+        horizontal_accuracy,
+      });
+      expect(sent.result.location).toEqual({ ...point, ...kept });
+    }
+    const venue = async (params) =>
+      (await call("sendVenue", { ...point, ...params })).result.venue;
+    expect(await venue({ title: " t ", foursquare_id: "f" })).toEqual({
+      location: point,
+      title: "t",
+      address: "",
+      foursquare_id: "f",
+    });
+    expect(await venue({ google_place_type: "g" })).toEqual({
+      location: point,
+      title: "",
+      address: "",
+      google_place_type: "g",
+    });
+  });
+
+  it("names a missing message to react to", async () => {
+    const { call } = await privateSetup();
+    expect(
+      await call("setMessageReaction", {
+        message_id: 2 ** 31 - 1,
+        reaction: [{ type: "emoji", emoji: "👍" }],
+      }),
+    ).toMatchObject({
+      status: 400,
+      description: "Bad Request: message to react not found",
+    });
+  });
+
+  it("unpins everything when a chat without topics is asked for one", async () => {
+    const { call } = await privateSetup();
+    const { message_id } = (await call("sendMessage", { text: "x" })).result;
+    for (const [method, params] of [
+      ["unpinAllGeneralForumTopicMessages"],
+      ["unpinAllForumTopicMessages", { message_thread_id: 5 }],
+    ]) {
+      await call("pinChatMessage", { message_id });
+      expect((await call("getChat")).result).toHaveProperty("pinned_message");
+      expect((await call(method, params)).result).toBe(true);
+      expect((await call("getChat")).result).not.toHaveProperty(
+        "pinned_message",
+      );
+    }
   });
 });

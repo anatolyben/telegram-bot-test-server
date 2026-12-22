@@ -34,6 +34,14 @@ import {
   isEmptyText,
 } from "./formatting.js";
 import {
+  checkHttpsLink,
+  checkLink,
+  linkUserId,
+  unparsableUrl,
+  urlParts,
+} from "./links.js";
+import { imageSides, isPhoto } from "./images.js";
+import {
   readRichMessage,
   RichMessageError,
   richMessageButtons,
@@ -91,13 +99,25 @@ const MEDIA_PERMISSIONS = Object.freeze([
 const ALL_PERMISSIONS = Object.freeze(
   Object.fromEntries(PERMISSION_KEYS.map((key) => [key, true])),
 );
-const NO_GIFTS = Object.freeze({
-  unlimited_gifts: false,
-  limited_gifts: false,
-  unique_gifts: false,
-  premium_subscription: false,
-  gifts_from_channels: false,
-});
+const giftTypes = (accepted) =>
+  Object.freeze({
+    unlimited_gifts: accepted,
+    limited_gifts: accepted,
+    unique_gifts: accepted,
+    premium_subscription: accepted,
+    gifts_from_channels: accepted,
+  });
+const NO_GIFTS = giftTypes(false);
+const ALL_GIFTS = giftTypes(true);
+
+/**
+ * The accent color of a chat that chose none: its id, without a channel's or
+ * supergroup's -100 prefix, modulo 7 (TDLib AccentColorId.h).
+ */
+function accentColor(id) {
+  const bare = Math.abs(id);
+  return (bare > 1_000_000_000_000 ? bare - 1_000_000_000_000 : bare) % 7;
+}
 
 /**
  * A ChatPermissions object as Telegram's Bot API server reads it
@@ -541,6 +561,9 @@ const QUOTE_ENTITIES = Object.freeze([
 const QUOTE_LENGTH_MAX = 1024;
 
 /** The content field a message carries, or null for a service message. */
+// The media a caption can stand above, and a spoiler can cover.
+const SPOILER_KINDS = new Set(["photo", "live_photo", "video", "animation"]);
+
 function contentType(message) {
   return CONTENT_FIELDS.find((field) => message[field] !== undefined) ?? null;
 }
@@ -1281,47 +1304,29 @@ function guessMimeType(fileName) {
   return extension ? MIME_TYPES[extension] : undefined;
 }
 
-/**
- * An image's width and height from its PNG, GIF or JPEG header, or null when
- * the header is unreadable.
- */
-function imageSides(bytes) {
-  let size = null;
-  if (bytes.length >= 24 && bytes.toString("latin1", 1, 4) === "PNG") {
-    size = [bytes.readUInt32BE(16), bytes.readUInt32BE(20)];
-  } else if (bytes.length >= 10 && bytes.toString("latin1", 0, 4) === "GIF8") {
-    size = [bytes.readUInt16LE(6), bytes.readUInt16LE(8)];
-  } else if (bytes[0] === 0xff && bytes[1] === 0xd8) {
-    // A JPEG's frame header (SOF0 to SOF15, but not DHT, JPG or DAC) holds it.
-    for (let at = 2; at + 9 <= bytes.length && bytes[at] === 0xff; ) {
-      const marker = bytes[at + 1];
-      if (
-        marker >= 0xc0 &&
-        marker <= 0xcf &&
-        ![0xc4, 0xc8, 0xcc].includes(marker)
-      ) {
-        size = [bytes.readUInt16BE(at + 7), bytes.readUInt16BE(at + 5)];
-        break;
-      }
-      at += 2 + bytes.readUInt16BE(at + 2);
-    }
-  }
-  return size?.[0] && size[1] ? size : null;
-}
+// The boxes Telegram fits a photo into, largest first, beside the photo itself
+// (https://core.telegram.org/api/files#image-thumbnail-types), but for the
+// smallest: a box of 90 where that page says 100.
+const PHOTO_BOXES = [2560, 1280, 800, 320, 90];
 
 /**
- * A photo's width and height, scaled down to Telegram's largest photo size,
- * "bounded by 2560x2560 pixels" (https://core.telegram.org/api/files); none
- * when its header is unreadable.
+ * A photo's sizes, smallest first, as Telegram answers sendPhoto: one for each
+ * box smaller than the image, and the image itself, or its 2560 box when it is
+ * larger. Each is scaled from the next larger one and rounds halves down. An
+ * image whose header is unreadable counts as 800x800.
  */
 function photoDimensions(bytes) {
-  const size = imageSides(bytes);
-  if (!size) return {};
-  const scale = Math.min(1, 2560 / Math.max(...size));
-  return {
-    width: Math.round(size[0] * scale),
-    height: Math.round(size[1] * scale),
-  };
+  let [width, height] = imageSides(bytes) ?? [800, 800];
+  const sizes = [{ width, height }];
+  for (const box of PHOTO_BOXES) {
+    const longest = Math.max(width, height);
+    if (longest <= box) continue;
+    const fit = (side) => Math.max(1, Math.ceil((side * box) / longest - 0.5));
+    [width, height] = [fit(width), fit(height)];
+    if (box === PHOTO_BOXES[0]) sizes.pop();
+    sizes.unshift({ width, height });
+  }
+  return sizes;
 }
 
 // "10 MB max size for photos, 50 MB for other files", and "The maximum file
@@ -1333,22 +1338,29 @@ const MAX_UPLOAD = 50 * MB;
 const MAX_DOWNLOAD = 20 * MB;
 
 /**
- * Refuse an upload over the Bot API's limits, and a photo whose "width and
- * height must not exceed 10000 in total", with a "ratio [of] at most 20"
- * (https://core.telegram.org/bots/api#sendphoto). An image whose header is
- * unreadable passes. UNVERIFIED: the errors, which the docs do not name; they
- * are those bots report.
+ * Refuse an upload over the Bot API's limits. UNVERIFIED: the error, which the
+ * docs do not name; it is the one bots report.
  */
 function requireUploadable(bytes, kind) {
   if (bytes.length > (kind === "photo" ? MAX_PHOTO_UPLOAD : MAX_UPLOAD)) {
     throw new TelegramError(413, "Request Entity Too Large");
   }
-  const sides = kind === "photo" ? imageSides(bytes) : null;
-  if (!sides) return;
+}
+
+/**
+ * Why Telegram's server refuses uploaded bytes as a photo, or null: they are
+ * no image it takes (isPhoto), or the "width and height must not exceed 10000
+ * in total", with a "ratio [of] at most 20"
+ * (https://core.telegram.org/bots/api#sendphoto).
+ */
+function photoProblem(bytes) {
+  if (!isPhoto(bytes)) return "IMAGE_PROCESS_FAILED";
+  const sides = imageSides(bytes);
+  if (!sides) return null;
   const [short, long] = sides.toSorted((a, b) => a - b);
-  if (short + long > 10_000 || long > 20 * short) {
-    throw new TelegramError(400, "Bad Request: PHOTO_INVALID_DIMENSIONS");
-  }
+  return short + long > 10_000 || long > 20 * short
+    ? "PHOTO_INVALID_DIMENSIONS"
+    : null;
 }
 
 /**
@@ -1381,67 +1393,6 @@ function unreadableFileId(id) {
 }
 
 /**
- * Why TDLib's parse_url cannot read a file's HTTP URL, or null when it can
- * (tdutils HttpUrl.cpp). A URL without a protocol reads as http.
- */
-function unparsableUrl(url) {
-  const protocol = /^([^:/?#@[\]]*):\/\//.exec(url);
-  if (protocol && !["http", "https"].includes(protocol[1].toLowerCase())) {
-    return "Unsupported URL protocol";
-  }
-  const authority = url
-    .slice(protocol ? protocol[0].length : 0)
-    .split(/[/?#]/)[0];
-  let colon = authority.length - 1;
-  while (colon > 0 && !":]@".includes(authority[colon])) colon -= 1;
-  let userinfoHost = authority;
-  if (colon > 0 && authority[colon] === ":") {
-    const port = authority.slice(colon + 1);
-    if (!/^0*[1-9]\d*$/.test(port) || Number(port) > 65535) {
-      return "Wrong port number specified in the URL";
-    }
-    userinfoHost = authority.slice(0, colon);
-  }
-  const at = userinfoHost.lastIndexOf("@");
-  const userinfo = at === -1 ? "" : userinfoHost.slice(0, at);
-  const host = userinfoHost.slice(at + 1);
-  const ipv6 = host.startsWith("[") && host.endsWith("]");
-  if (ipv6) {
-    const address = host.length > 2 ? host.slice(1, -1) : host;
-    // inet_pton takes no zone index.
-    if (!net.isIPv6(address) || address.includes("%")) {
-      return "Wrong IPv6 address specified in the URL";
-    }
-  }
-  if (host === "") return "URL host is empty";
-  if (host === ".") return "Host is invalid";
-  if (ipv6) return null;
-  // Letters, digits, RFC 3986's other allowed characters, percent-encoded
-  // bytes and any non-ASCII character.
-  const disallowed = (part, name, colonAllowed) => {
-    for (let i = 0; i < part.length; i += 1) {
-      const char = part[i];
-      if (
-        /[\w.\-!$,~*'();&+=]/.test(char) ||
-        (colonAllowed && char === ":") ||
-        char.charCodeAt(0) >= 128
-      ) {
-        continue;
-      }
-      if (char !== "%") return `Disallowed character in URL ${name}`;
-      if (!/^[\da-f]{2}$/i.test(part.slice(i + 1, i + 3))) {
-        return `Wrong percent-encoded symbol in URL ${name}`;
-      }
-      i += 2;
-    }
-    return null;
-  };
-  return (
-    disallowed(host, "host", false) ?? disallowed(userinfo, "userinfo", true)
-  );
-}
-
-/**
  * Whether the viewer can answer on a server listening there: a loopback
  * address, or a wildcard one, which loopback reaches too.
  */
@@ -1470,107 +1421,6 @@ function httpUrl(value) {
   } catch {
     return false;
   }
-}
-
-/**
- * The parts of an HTTP URL TDLib's parse_url reads (tdutils HttpUrl.cpp),
- * for a URL unparsableUrl accepts: the protocol (http without one), user
- * info, the host in ASCII lower case, the port given, and the rest, which
- * starts with "/", loses trailing spaces and has bytes up to 0x20
- * percent-encoded.
- */
-function urlParts(url) {
-  const protocol = /^([^:/?#@[\]]*):\/\//.exec(url);
-  const rest = url.slice(protocol ? protocol[0].length : 0);
-  const end = rest.search(/[/?#]/);
-  const authority = end === -1 ? rest : rest.slice(0, end);
-  let colon = authority.length - 1;
-  while (colon > 0 && !":]@".includes(authority[colon])) colon -= 1;
-  const hasPort = colon > 0 && authority[colon] === ":";
-  const userinfoHost = hasPort ? authority.slice(0, colon) : authority;
-  const at = userinfoHost.lastIndexOf("@");
-  const host = userinfoHost
-    .slice(at + 1)
-    .replace(/[A-Z]/g, (char) => char.toLowerCase());
-  const query = (end === -1 ? "" : rest.slice(end)).replace(
-    /[ \t\r\n\0\v]+$/,
-    "",
-  );
-  return {
-    protocol: protocol ? protocol[1].toLowerCase() : "http",
-    userinfo: at === -1 ? "" : userinfoHost.slice(0, at),
-    host,
-    ipv6: host.startsWith("["),
-    port: hasPort ? Number(authority.slice(colon + 1)) : 0,
-    query: `${query.startsWith("/") ? "" : "/"}${query}`.replace(
-      /[\0-\x20]/g,
-      (char) =>
-        `%${char.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")}`,
-    ),
-  };
-}
-
-/**
- * A text link's URL as TDLib checks and rewrites it (LinkManager::check_link):
- * a tg:, ton: or tonsite: link keeps its scheme and needs a host of letters,
- * digits, "-" and "_"; any other must be an HTTP URL whose host has a dot,
- * and comes back as HttpUrl::get_url writes it. Returns { url } or { error }.
- */
-function checkLink(link) {
-  const scheme = ["tg", "ton", "tonsite"].find(
-    (name) => link.slice(0, name.length + 1).toLowerCase() === `${name}:`,
-  );
-  let rest = scheme ? link.slice(scheme.length + 1) : link;
-  if (scheme && rest.startsWith("//")) rest = rest.slice(2);
-  const unparsable = unparsableUrl(rest);
-  if (unparsable) return { error: unparsable };
-  const url = urlParts(rest);
-  if (scheme) {
-    if (
-      rest.slice(0, 7).toLowerCase() === "http://" ||
-      url.protocol === "https" ||
-      url.userinfo ||
-      url.port ||
-      url.ipv6
-    ) {
-      return { error: scheme === "tg" ? "Wrong tg URL" : "Wrong ton URL" };
-    }
-    if (
-      /[^a-z0-9_.-]/.test(url.host) ||
-      (scheme !== "tonsite" && url.host.includes("."))
-    ) {
-      return { error: "Unallowed characters in URL host" };
-    }
-    const query = url.query[1] === "?" ? url.query.slice(1) : url.query;
-    return { url: `${scheme}://${url.host}${query}` };
-  }
-  if (!url.host.includes(".") && !url.ipv6) return { error: "Wrong HTTP URL" };
-  return {
-    url: `${url.protocol}://${url.userinfo ? `${url.userinfo}@` : ""}${url.host}${url.port ? `:${url.port}` : ""}${url.query}`,
-  };
-}
-
-/**
- * The user a tg://user?id= link names, as TDLib's
- * LinkManager::get_link_user_id reads it, or null.
- */
-function linkUserId(url) {
-  const link = /^tg:(?:\/\/)?user(?=[/?#]|$)\/?\?([^#]*)/.exec(
-    url.replace(/[A-Z]/g, (char) => char.toLowerCase()),
-  );
-  if (!link) return null;
-  for (const parameter of link[1].split("&")) {
-    const equals = parameter.indexOf("=");
-    if ((equals === -1 ? parameter : parameter.slice(0, equals)) !== "id") {
-      continue;
-    }
-    const value = equals === -1 ? "" : parameter.slice(equals + 1);
-    if (!/^-?\d+$/.test(value)) return null;
-    const id = BigInt(value);
-    // UserId::is_valid: from 1 to 2^40 - 1.
-    return id > 0n && id < 2n ** 40n ? Number(id) : null;
-  }
-  return null;
 }
 
 // The rights a startgroup or startchannel link's admin= parameter names, by
@@ -2656,14 +2506,11 @@ export async function startTestServer({
     }
     text = cleanInput(text);
     if (text === "") throw refuse("menu button text must be non-empty");
-    // It takes HTTPS links alone, checked once the URL can be read.
-    const checked = checkLink(url);
-    const scheme = /^(tg|ton|tonsite):(\/\/)?/i.exec(url)?.[0] ?? "";
-    const invalid =
-      unparsableUrl(url.slice(scheme.length)) ??
-      (/^https:/i.test(url) ? checked.error : "Only HTTPS links are allowed");
-    if (invalid) {
-      throw refuse(`menu button Web App URL '${url}' is invalid: ${invalid}`);
+    const checked = checkHttpsLink(url);
+    if (checked.error) {
+      throw refuse(
+        `menu button Web App URL '${url}' is invalid: ${checked.error}`,
+      );
     }
     return { type: "web_app", text, web_app: { url: checked.url } };
   }
@@ -3444,6 +3291,11 @@ export async function startTestServer({
       );
     }
     requirePinRights(chat, caller);
+    // Telegram unpins every message of a private chat without topics, whatever
+    // topic is named.
+    if (chat.type === "private" && !topicsOf(chat)) {
+      return methods.unpinAllChatMessages(p, caller);
+    }
     if (!topicsOf(chat)) {
       throw new TelegramError(400, "Bad Request: chat doesn't have topics");
     }
@@ -3595,7 +3447,7 @@ export async function startTestServer({
 
   /** promoteChatMember and unbanChatMember work only there. */
   function requireSupergroupOrChannel(chat) {
-    if (chat.type === "group") {
+    if (["group", "private"].includes(chat.type)) {
       throw new TelegramError(
         400,
         "Bad Request: method is available only in supergroup and channel chats",
@@ -3692,8 +3544,24 @@ export async function startTestServer({
     else chat.joinedVia.delete(Number(userId));
   }
 
+  /** A private chat has none (TDLib can_manage_dialog_join_requests). */
+  function requireJoinRequests(chat) {
+    if (chat.type === "private") {
+      throw new TelegramError(
+        400,
+        "Bad Request: the chat can't have join requests",
+      );
+    }
+  }
+
   /** Managing invite links needs the can_invite_users administrator right. */
   function requireInviteRights(chat, caller) {
+    if (chat.type === "private") {
+      throw new TelegramError(
+        400,
+        "Bad Request: can't invite members to a private chat",
+      );
+    }
     if (!hasRight(chat, caller.id, "can_invite_users")) {
       throw new TelegramError(
         400,
@@ -5271,7 +5139,7 @@ export async function startTestServer({
     if (bytes.length === 0) throw new TelegramError(400, "PHOTO_INVALID");
     chat.photo = registerPhoto(bytes);
     const message = addMessage(chat, actor, {
-      new_chat_photo: photoSizes(chat.photo),
+      new_chat_photo: [photoSize(chat.photo)],
     });
     await emit("message", message);
     return { message_id: message.message_id };
@@ -5595,7 +5463,7 @@ export async function startTestServer({
    */
   function registerFile(bytes, kind, meta = {}) {
     // A photo's size is its image's; its sender says nothing about it.
-    const said = kind === "photo" ? photoDimensions(bytes) : meta;
+    const said = kind === "photo" ? photoDimensions(bytes).at(-1) : meta;
     const fileName = said.file_name ?? bytes.fileName;
     const mimeType =
       said.mime_type ??
@@ -5655,20 +5523,40 @@ export async function startTestServer({
    * seenBy turns into each other bot's own.
    */
   function fileView(file) {
-    const { data, ids: _ids, ...described } = file;
+    const {
+      data: _data,
+      ids: _ids,
+      sizes: _sizes,
+      whole: _whole,
+      ...described
+    } = file;
     return {
       file_id: fileIdFor(file, bot.id),
-      size: data.length,
+      size: fileSize(file),
       ...described,
     };
   }
 
+  /**
+   * A file's size in bytes. A photo's smaller size holds the whole image (see
+   * photoSizes), and is given its share of the image's bytes, so that the
+   * largest file_size is still the largest photo's.
+   */
+  function fileSize({ data, whole, width, height }) {
+    if (!whole) return data.length;
+    const share = (width * height) / (whole.width * whole.height);
+    return Math.max(1, Math.round(data.length * share));
+  }
+
   /** Where a bot downloads a file, under its own file_id. */
   function filePath(file, fileId) {
-    const extension = PHOTO_KINDS.has(file.kind)
-      ? "jpg"
-      : (MEMBER_MEDIA[file.kind]?.ext ?? "mp4");
-    return `${FILE_TYPES[file.kind].directory}/${fileId}.${extension}`;
+    let extension = `.${MEMBER_MEDIA[file.kind]?.ext ?? "mp4"}`;
+    if (PHOTO_KINDS.has(file.kind)) extension = ".jpg";
+    // A named file keeps its name's extension, or has none.
+    else if (file.file_name) {
+      extension = /\.[a-z0-9-]+$/i.exec(file.file_name)?.[0] ?? "";
+    }
+    return `${FILE_TYPES[file.kind].directory}/${fileId}${extension}`;
   }
 
   /**
@@ -5764,6 +5652,9 @@ export async function startTestServer({
     const named = namedFile(p, value);
     if (named === null) return null;
     if (Buffer.isBuffer(named)) {
+      if (named.length === 0) {
+        throw new TelegramError(400, "Bad Request: file must be non-empty");
+      }
       requireUploadable(named, kind);
       return registerFile(named, kind, meta);
     }
@@ -5780,7 +5671,7 @@ export async function startTestServer({
         );
       }
       if (held.botId !== caller.id) throw new TelegramError(400, mediaEmpty);
-      const view = fileView(held.file);
+      const view = fileView(held.file.whole ?? held.file);
       return heldKind === "live_photo" && kind !== "live_photo"
         ? { ...view, kind: "video" }
         : view;
@@ -5810,6 +5701,23 @@ export async function startTestServer({
     return Buffer.isBuffer(value) || (typeof value === "string" && value !== "")
       ? value
       : null;
+  }
+
+  /**
+   * Refuse a photo a bot uploads that Telegram's server would (photoProblem).
+   * TDLib uploads a photo only after its own checks, so this comes after them.
+   * An album's error names the item by its number.
+   */
+  function requirePhoto(p, value, number = null) {
+    const named = namedFile(p, value);
+    const problem = Buffer.isBuffer(named) ? photoProblem(named) : null;
+    if (!problem) return;
+    throw new TelegramError(
+      400,
+      number === null
+        ? `Bad Request: ${problem}`
+        : `Bad Request: failed to send message #${number} with the error message "${problem}"`,
+    );
   }
 
   /**
@@ -5924,19 +5832,27 @@ export async function startTestServer({
   }
 
   /**
-   * A photo's sizes. Telegram lists several, each bounded by a box from
-   * 100x100 up; here there is one, the largest.
+   * A photo's sizes, smallest first (photoDimensions). Each is a file of its
+   * own, with a file_id that sends the whole photo again. This server does not
+   * scale images, so a smaller size downloads as the whole one.
    */
   function photoSizes(photo) {
-    return [
-      {
-        file_id: photo.file_id,
-        file_unique_id: photo.file_unique_id,
-        width: photo.width ?? 800,
-        height: photo.height ?? 800,
-        file_size: photo.size,
-      },
-    ];
+    const { file } = files.get(photo.file_id);
+    file.sizes ??= photoDimensions(file.data)
+      .slice(0, -1)
+      .map((size) => ({
+        ...size,
+        kind: "photo",
+        data: file.data,
+        whole: file,
+        file_unique_id: fileUniqueId(),
+        ids: {},
+      }));
+    return [...file.sizes.map(fileView), photo].map(photoSize);
+  }
+
+  function photoSize({ file_id, file_unique_id, width, height, size }) {
+    return { file_id, file_unique_id, width, height, file_size: size };
   }
 
   // ── Bot API ────────────────────────────────────────────────────────────
@@ -5944,16 +5860,20 @@ export async function startTestServer({
   const methods = {
     getMe: (_p, caller) => ({
       ...userObject(caller),
+      ...(caller.username ? { active_usernames: [caller.username] } : {}),
       can_join_groups: caller.canJoinGroups,
       can_read_all_group_messages: !caller.privacyMode,
       supports_inline_queries: false,
-      supports_join_request_queries: caller.joinRequestQueries,
+      needs_inline_query_location: false,
+      supports_guest_queries: false,
       // Every bot here can be connected to a business account.
       can_connect_to_business: true,
+      has_main_web_app: false,
       has_topics_enabled: caller.topicsEnabled,
       has_topic_sidebar: caller.topicSidebar,
       allows_users_to_create_topics: caller.usersCreateTopics,
       can_manage_bots: caller.managesBots,
+      supports_join_request_queries: caller.joinRequestQueries,
     }),
     setMySettings: (p, caller) => changeSettings(caller, p),
     setMyName: (p, caller) => setBotText(caller, "name", p),
@@ -6167,7 +6087,7 @@ export async function startTestServer({
         );
         if (!entry) throw new TelegramError(400, "Bad Request: chat not found");
         const common = {
-          accent_color_id: 0,
+          accent_color_id: accentColor(entry.id),
           max_reaction_count: 11,
           accepted_gift_types: { ...NO_GIFTS },
         };
@@ -6209,7 +6129,7 @@ export async function startTestServer({
             ? { invite_link: primaryLink(chat, caller).invite_link }
             : {}),
           ...(chat.photo ? { photo: chatPhotoObject(chat.photo) } : {}),
-          accent_color_id: 0,
+          accent_color_id: accentColor(chat.id),
           max_reaction_count: 11,
           accepted_gift_types: { ...NO_GIFTS },
         };
@@ -6229,27 +6149,43 @@ export async function startTestServer({
         type: "private",
         first_name: user.first_name,
         ...(user.last_name ? { last_name: user.last_name } : {}),
-        ...(user.username ? { username: user.username } : {}),
+        ...(user.username
+          ? { username: user.username, active_usernames: [user.username] }
+          : {}),
+        ...(user.is_bot ? {} : { can_send_gift: true }),
         ...(user.bio ? { bio: user.bio } : {}),
         ...(photo ? { photo: chatPhotoObject(photo) } : {}),
         ...(pinned ? { pinned_message: pinnedMessage(pinned.message) } : {}),
-        accent_color_id: 0,
+        accent_color_id: accentColor(user.id),
         max_reaction_count: 11,
-        accepted_gift_types: { ...NO_GIFTS },
+        // A person accepts every gift until they choose otherwise.
+        accepted_gift_types: { ...(user.is_bot ? NO_GIFTS : ALL_GIFTS) },
       };
     },
     // The bot reads its own status with Read access, anyone else's with
     // ReadMembers (process_get_chat_member_query).
     getChatMember: (p, caller) => {
       const userId = userIdParam(p.user_id);
-      const chat = requireChat(p.chat_id, caller, {
+      const chat = botChat(p.chat_id, caller, {
         readOnly: userId === caller.id,
       });
+      if (chat.type === "private") {
+        if (![chat.id, caller.id].includes(userId)) {
+          throw new TelegramError(400, "Bad Request: member not found");
+        }
+        return { user: userObject(requireUser(userId)), status: "member" };
+      }
       return chatMemberObject(chat, userId, caller);
     },
     // Other bots are left out unless return_bots is set.
     getChatAdministrators: (p, caller) => {
-      const chat = requireChat(p.chat_id, caller);
+      const chat = botChat(p.chat_id, caller);
+      if (chat.type === "private") {
+        throw new TelegramError(
+          400,
+          "Bad Request: there are no administrators in the private chat",
+        );
+      }
       return [...chat.members.entries()]
         .filter(([, m]) => ["creator", "administrator"].includes(m.status))
         .filter(
@@ -6259,7 +6195,9 @@ export async function startTestServer({
         .map(([id]) => chatMemberObject(chat, id, caller));
     },
     getChatMemberCount: (p, caller) => {
-      const chat = requireChat(p.chat_id, caller);
+      const chat = botChat(p.chat_id, caller);
+      // Its two sides (Client.cpp process_get_chat_member_count_query).
+      if (chat.type === "private") return 2;
       return [...chat.members.keys()].filter((id) => isInChat(chat, id)).length;
     },
     getUserProfilePhotos: (p) => {
@@ -6269,7 +6207,7 @@ export async function startTestServer({
       const photos = (user.photos ?? []).slice(offset, offset + limit);
       return {
         total_count: user.photos?.length ?? 0,
-        photos: photos.map(photoSizes),
+        photos: photos.map((photo) => [photoSize(photo)]),
       };
     },
     getFile: (p, caller) => {
@@ -6289,7 +6227,7 @@ export async function startTestServer({
       return {
         file_id: p.file_id,
         file_unique_id: held.file.file_unique_id,
-        file_size: held.file.data.length,
+        file_size: fileSize(held.file),
         file_path: filePath(held.file, p.file_id),
       };
     },
@@ -6348,6 +6286,7 @@ export async function startTestServer({
           return {
             text: formatted.caption,
             entities: formatted.caption_entities,
+            above: isTrue(p.show_caption_above_media),
           };
         }),
       );
@@ -6376,12 +6315,11 @@ export async function startTestServer({
         p.media.media.startsWith("attach://")
           ? p[p.media.media.slice("attach://".length)]
           : null;
-      const photo = Buffer.isBuffer(attached) ? registerPhoto(attached) : null;
-      return sendFrom(p, caller, {
-        poll: {
-          ...poll,
-          ...(photo ? { media: { photo: photoSizes(photo) } } : {}),
-        },
+      return sendFrom(p, caller, () => {
+        if (!Buffer.isBuffer(attached)) return { poll };
+        requirePhoto(p, p.media.media);
+        const photo = photoSizes(registerPhoto(attached));
+        return { poll: { ...poll, media: { photo } } };
       });
     },
     // Bots get updates about the polls they stop and the polls they sent
@@ -6403,12 +6341,9 @@ export async function startTestServer({
       }
       requireEditable(chat, entry, caller, "poll");
       if (entry.message.poll.is_closed) {
-        throw new TelegramError(
-          400,
-          "Bad Request: poll has already been closed",
-        );
+        throw new TelegramError(400, "Bad Request: poll can't be stopped");
       }
-      requireButtonData(markup);
+      requireButtonData(checkedMarkup(markup));
       entry.message.poll.is_closed = true;
       // Only a message's poll carries its description and media.
       const {
@@ -6453,10 +6388,17 @@ export async function startTestServer({
       if (replaced) {
         delete content.caption;
         delete content.caption_entities;
+        delete content.show_caption_above_media;
       }
-      const copy = await sendFrom(p, caller, () =>
-        replaced ? { ...content, ...caption() } : content,
-      );
+      const copy = await sendFrom(p, caller, () => {
+        if (!replaced) return content;
+        const fields = caption();
+        return {
+          ...content,
+          ...fields,
+          ...captionAbove(contentType(content), p, fields),
+        };
+      });
       // A MessageId names no chat, so it is the copying bot's own here.
       return {
         message_id: ownMessageId(
@@ -6642,11 +6584,11 @@ export async function startTestServer({
         p.permissions,
         p.use_independent_chat_permissions,
       );
-      const chat = requireChat(p.chat_id, caller);
-      if (chat.type === "channel") {
+      const chat = botChat(p.chat_id, caller);
+      if (["channel", "private"].includes(chat.type)) {
         throw new TelegramError(
           400,
-          "Bad Request: can't change channel chat permissions",
+          `Bad Request: can't change ${chat.type} chat permissions`,
         );
       }
       requireRight(
@@ -6659,10 +6601,16 @@ export async function startTestServer({
       return true;
     },
     leaveChat: (p, caller) => {
-      const chat = requireChat(p.chat_id, caller, {
+      const chat = botChat(p.chat_id, caller, {
         readOnly: true,
         readsUpgraded: true,
       });
+      if (chat.type === "private") {
+        throw new TelegramError(
+          400,
+          "Bad Request: chat member status can't be changed in private chats",
+        );
+      }
       // TDLib refuses to leave a basic group that was upgraded.
       if (chat.migratedTo != null) {
         throw new TelegramError(400, "Bad Request: chat is deactivated");
@@ -6713,7 +6661,7 @@ export async function startTestServer({
         p.permissions,
         p.use_independent_chat_permissions,
       );
-      const chat = requireChat(p.chat_id, caller);
+      const chat = botChat(p.chat_id, caller);
       if (chat.type !== "supergroup") {
         throw new TelegramError(
           400,
@@ -6742,7 +6690,13 @@ export async function startTestServer({
     },
     banChatMember: (p, caller) => {
       const userId = userIdParam(p.user_id);
-      const chat = requireChat(p.chat_id, caller);
+      const chat = botChat(p.chat_id, caller);
+      if (chat.type === "private") {
+        throw new TelegramError(
+          400,
+          "Bad Request: can't ban members in private chats",
+        );
+      }
       const user = requireUser(userId);
       assertCanModerate(chat, userId, { caller });
       const before = memberStatus(chat, userId);
@@ -6778,7 +6732,7 @@ export async function startTestServer({
     },
     unbanChatMember: (p, caller) => {
       const userId = userIdParam(p.user_id);
-      const chat = requireChat(p.chat_id, caller);
+      const chat = botChat(p.chat_id, caller);
       requireSupergroupOrChannel(chat);
       requireRight(
         chat,
@@ -6809,7 +6763,8 @@ export async function startTestServer({
     // none for it (`query`).
     approveChatJoinRequest: (p, caller, { query = false } = {}) => {
       const userId = userIdParam(p.user_id);
-      const chat = requireChat(p.chat_id, query ? null : caller);
+      const chat = query ? requireChat(p.chat_id) : botChat(p.chat_id, caller);
+      requireJoinRequests(chat);
       requireRight(
         chat,
         caller,
@@ -6846,7 +6801,8 @@ export async function startTestServer({
     },
     declineChatJoinRequest: (p, caller, { query = false } = {}) => {
       const userId = userIdParam(p.user_id);
-      const chat = requireChat(p.chat_id, query ? null : caller);
+      const chat = query ? requireChat(p.chat_id) : botChat(p.chat_id, caller);
+      requireJoinRequests(chat);
       requireRight(
         chat,
         caller,
@@ -6866,7 +6822,7 @@ export async function startTestServer({
       return true;
     },
     createChatInviteLink: (p, caller) => {
-      const chat = requireChat(p.chat_id, caller);
+      const chat = botChat(p.chat_id, caller);
       // TDLib refuses a member_limit with creates_join_request before it
       // checks the bot's rights.
       const fields = inviteLinkFields(p);
@@ -6874,7 +6830,7 @@ export async function startTestServer({
       return { ...addInviteLink(chat, caller, fields) };
     },
     exportChatInviteLink: (p, caller) => {
-      const chat = requireChat(p.chat_id, caller);
+      const chat = botChat(p.chat_id, caller);
       requireInviteRights(chat, caller);
       return replacePrimaryLink(chat, caller).invite_link;
     },
@@ -6892,7 +6848,11 @@ export async function startTestServer({
           : "Bad Request: invalid location specified",
       );
       return sendFrom(p, caller, () => ({
-        location: { ...location(), ...liveLocation(p) },
+        location: {
+          ...location(),
+          ...liveLocation(p),
+          ...accuracyField(streamDouble(String(p.horizontal_accuracy ?? ""))),
+        },
       }));
     },
     sendVenue: (p, caller) => {
@@ -6900,21 +6860,23 @@ export async function startTestServer({
         p,
         "Bad Request: wrong venue location specified",
       );
-      // UNVERIFIED: Telegram's Bot API and TDLib do not check these; the
-      // answer for an empty title or address is not documented.
-      if (!p.title || !p.address) {
-        throw new TelegramError(
-          400,
-          "Bad Request: venue needs title and address",
-        );
-      }
+      // Telegram sends a venue without a title or address too, and names one
+      // provider, Foursquare before Google (process_send_venue_query).
+      const text = (name) => trimSpaces(cleanInput(String(p[name] ?? "")));
+      const provider = ["foursquare", "google_place"].find(
+        (name) => text(`${name}_id`) || text(`${name}_type`),
+      );
+      const place = ["id", "type"]
+        .map((field) => `${provider}_${field}`)
+        .filter(text);
       return sendFrom(p, caller, () => {
         const point = location();
         return {
           venue: {
             location: point,
-            title: String(p.title),
-            address: String(p.address),
+            title: text("title"),
+            address: text("address"),
+            ...Object.fromEntries(place.map((name) => [name, text(name)])),
           },
           location: point,
         };
@@ -7036,11 +6998,19 @@ export async function startTestServer({
               );
             }
           }
+          for (const [index, item] of items.entries()) {
+            if (item.type === "photo") requirePhoto(p, item.media, index + 1);
+            if (item.type === "live_photo") {
+              requirePhoto(p, item.photo, index + 1);
+            }
+          }
           const mediaGroupId =
             items.length > 1 ? String(nextMediaGroupId++) : undefined;
-          return media.map(({ photo, file, caption }) => ({
+          return media.map(({ photo, file, caption }, index) => ({
             ...mediaFields(photo ? "live_photo" : file.kind, file, photo),
             ...caption,
+            ...captionAbove(types[index], items[index], caption),
+            ...mediaSpoiler(types[index], items[index]),
             ...(mediaGroupId ? { media_group_id: mediaGroupId } : {}),
           }));
         },
@@ -7048,7 +7018,7 @@ export async function startTestServer({
     },
     promoteChatMember: (p, caller) => {
       const userId = userIdParam(p.user_id);
-      const chat = requireChat(p.chat_id, caller);
+      const chat = botChat(p.chat_id, caller);
       requireSupergroupOrChannel(chat);
       requireUser(userId);
       if (!hasRight(chat, caller.id, "can_promote_members")) {
@@ -7101,8 +7071,8 @@ export async function startTestServer({
     },
     setChatAdministratorCustomTitle: (p, caller) => {
       const userId = userIdParam(p.user_id);
-      const chat = requireChat(p.chat_id, caller);
-      if (chat.type === "channel") {
+      const chat = botChat(p.chat_id, caller);
+      if (["channel", "private"].includes(chat.type)) {
         throw new TelegramError(
           400,
           "Bad Request: method is available only in groups and supergroups",
@@ -7147,7 +7117,7 @@ export async function startTestServer({
     // setting the current title again succeeds without a change
     // (DialogManager.cpp set_dialog_title).
     setChatTitle: (p, caller) => {
-      const chat = requireChat(p.chat_id, caller);
+      const chat = botChat(p.chat_id, caller);
       const title = trimSpaces(
         stripEmpty(p.title, 128).replace(/[ \n\u00a0]+/g, " "),
       );
@@ -7166,7 +7136,7 @@ export async function startTestServer({
     // The description is cut to 255 characters (ChatManager.cpp
     // set_channel_description).
     setChatDescription: (p, caller) => {
-      const chat = requireChat(p.chat_id, caller);
+      const chat = botChat(p.chat_id, caller);
       requireInfoRight(chat, caller, "set chat description");
       const description = stripEmpty(p.description, 255);
       if (description === (chat.description ?? "")) {
@@ -7179,7 +7149,7 @@ export async function startTestServer({
       return true;
     },
     setChatPhoto: (p, caller) => {
-      const chat = requireChat(p.chat_id, caller);
+      const chat = botChat(p.chat_id, caller);
       requireInfoRight(chat, caller, "change chat photo");
       if (!Buffer.isBuffer(p.photo)) {
         throw new TelegramError(
@@ -7190,12 +7160,12 @@ export async function startTestServer({
       chat.photo = registerPhoto(p.photo);
       void emit(
         "message",
-        addMessage(chat, caller, { new_chat_photo: photoSizes(chat.photo) }),
+        addMessage(chat, caller, { new_chat_photo: [photoSize(chat.photo)] }),
       );
       return true;
     },
     deleteChatPhoto: (p, caller) => {
-      const chat = requireChat(p.chat_id, caller);
+      const chat = botChat(p.chat_id, caller);
       requireInfoRight(chat, caller, "change chat photo");
       if (!chat.photo) {
         throw new TelegramError(400, "Bad Request: CHAT_NOT_MODIFIED");
@@ -7209,7 +7179,7 @@ export async function startTestServer({
     },
     // An edit sets every field of the link; one left out takes its default.
     editChatInviteLink: (p, caller) => {
-      const chat = requireChat(p.chat_id, caller);
+      const chat = botChat(p.chat_id, caller);
       requireInviteRights(chat, caller);
       const fields = inviteLinkFields(p);
       if (String(p.invite_link ?? "") === "") {
@@ -7246,7 +7216,7 @@ export async function startTestServer({
       const chat = botChat(p.chat_id, caller, { readOnly: true });
       let entry = botMessage(chat, p.message_id, caller);
       if (!entry || entry.deleted) {
-        throw new TelegramError(400, "Bad Request: MESSAGE_ID_INVALID");
+        throw new TelegramError(400, "Bad Request: message to react not found");
       }
       const group = entry.message.media_group_id;
       if (group) {
@@ -7370,7 +7340,7 @@ export async function startTestServer({
     // Revokes a link the bot created; a revoked primary link is replaced by
     // a new one.
     revokeChatInviteLink: (p, caller) => {
-      const chat = requireChat(p.chat_id, caller);
+      const chat = botChat(p.chat_id, caller);
       requireInviteRights(chat, caller);
       if (String(p.invite_link ?? "") === "") {
         throw new TelegramError(
@@ -7539,12 +7509,65 @@ export async function startTestServer({
   }
 
   /**
-   * callback_data is 1-64 bytes (https://core.telegram.org/bots/api#inlinekeyboardbutton).
-   * Telegram's servers, not the Bot API server, refuse longer data, so this
-   * comes after the chat and message checks, as the message is stored.
+   * An inline keyboard with its buttons' URLs as TDLib checks and rewrites
+   * them (InlineKeyboardButton.cpp get_inline_keyboard_button). TDLib reads
+   * the keyboard once the chat and message are found, before a sent or edited
+   * text's length.
+   */
+  function checkedMarkup(markup) {
+    if (!markup) return markup;
+    const refuse = (reason) => new TelegramError(400, `Bad Request: ${reason}`);
+    const checked = (button) => {
+      const action = inlineButtonAction(button);
+      if (action === "url") {
+        const url = String(button.url);
+        const userId = linkUserId(url);
+        if (userId !== null)
+          return { ...button, url: `tg://user?id=${userId}` };
+        const link = checkLink(url);
+        if (link.error) {
+          throw refuse(
+            `inline keyboard button URL '${url}' is invalid: ${link.error}`,
+          );
+        }
+        return { ...button, url: link.url };
+      }
+      const name = { web_app: "Web App", login_url: "login" }[action];
+      const url = button?.[action]?.url;
+      if (!name || typeof url !== "string") return button;
+      if (linkUserId(url) !== null) {
+        throw refuse(`link to a user can't be used in ${name} URL buttons`);
+      }
+      const link = checkHttpsLink(url);
+      if (link.error) {
+        throw refuse(
+          `inline keyboard button ${name} URL '${url}' is invalid: ${link.error}`,
+        );
+      }
+      return { ...button, [action]: { ...button[action], url: link.url } };
+    };
+    return {
+      ...markup,
+      inline_keyboard: markup.inline_keyboard.map((row) =>
+        Array.isArray(row) ? row.map(checked) : row,
+      ),
+    };
+  }
+
+  /**
+   * callback_data is 1-64 bytes (https://core.telegram.org/bots/api#inlinekeyboardbutton),
+   * and a tg://user?id= button names a user there is. Telegram's servers, not
+   * the Bot API server, refuse others, so this comes after the chat and
+   * message checks, as the message is stored.
    */
   function requireButtonData(markup) {
     for (const button of markup?.inline_keyboard.flat() ?? []) {
+      if (inlineButtonAction(button) === "url") {
+        const userId = linkUserId(String(button.url));
+        if (userId !== null && !users.has(userId)) {
+          throw new TelegramError(400, "Bad Request: BUTTON_USER_INVALID");
+        }
+      }
       if (
         inlineButtonAction(button) === "callback_data" &&
         Buffer.byteLength(String(button.callback_data)) > 64
@@ -7580,7 +7603,7 @@ export async function startTestServer({
     const inline = inlineMarkup(p.reply_markup);
     const keyboard = isReplyKeyboard(p.reply_markup);
     const requests = keyboard ? managedBotRequests(p.reply_markup) : [];
-    const markup = keyboard ? undefined : inline;
+    const given = keyboard ? undefined : inline;
     const ephemeral = p.ephemeral_message_parameters;
     const chat = botChat(p.chat_id, caller, { send: true });
     requireCanSend(chat, caller, what);
@@ -7605,6 +7628,7 @@ export async function startTestServer({
     }
     const reply = replyFields(chat, p, caller, parameters);
     const thread = topicParam(p) || threadOfReply(chat, reply.reply_to_message);
+    const markup = checkedMarkup(given);
     // Content given as a function is read only now, after the chat and reply
     // checks, as TDLib reads a file or live location only when it sends.
     const body = typeof fields === "function" ? fields(chat) : fields;
@@ -8065,7 +8089,7 @@ export async function startTestServer({
     const formatted = formatOrFail(text, p.parse_mode, p.entities);
     const options = linkPreviewOptions(p, formatted);
     return () => {
-      if (isEmptyText(formatted.text) && !options?.url) {
+      if (isEmptyText(formatted.text) && !previewUrl(p)) {
         throw new TelegramError(400, "Bad Request: text must be non-empty");
       }
       if ([...formatted.text].length > 4096)
@@ -8183,10 +8207,9 @@ export async function startTestServer({
           "New files can't be uploaded using the method",
         );
       }
-      return richMediaBlock(
-        sentFile(p, input.media, kind, caller, senderMeta(input)),
-        input.has_spoiler === true,
-      );
+      const file = sentFile(p, input.media, kind, caller, senderMeta(input));
+      if (kind === "photo") requirePhoto(p, input.media);
+      return richMediaBlock(file, input.has_spoiler === true);
     };
   }
 
@@ -8354,26 +8377,29 @@ export async function startTestServer({
   }
 
   /**
-   * Message.link_preview_options: the options a send or edit gave, only when
-   * they differ from the defaults. As TDLib keeps them, a disabled preview
-   * drops the URL, small or large media need an explicit URL
-   * (InputMessageText.cpp), and disabling the preview of a text without a
-   * link changes nothing (MessageContent.cpp).
+   * Message.link_preview_options of a bot's text. A bot sees the URL of its
+   * preview, the one given or else the text's first link, also when that page
+   * has none (MessageContent.cpp get_message_content). A disabled preview
+   * drops the URL and is shown only for a text with a link; small or large
+   * media need a URL given (InputMessageText.cpp).
    */
   function linkPreviewOptions(p, formatted) {
-    const given =
-      p.link_preview_options ??
-      (isTrue(p.disable_web_page_preview) ? { is_disabled: true } : null);
-    if (given === null || typeof given !== "object") return null;
+    const given = Object(
+      p.link_preview_options || {
+        is_disabled: isTrue(p.disable_web_page_preview),
+      },
+    );
+    const link = previewLink(formatted);
     const disabled = given.is_disabled === true;
-    const url = disabled ? "" : String(given.url ?? "");
+    const chosen = previewUrl(p);
+    const url = disabled ? "" : chosen || link;
     const options = {
-      ...(disabled && hasPreviewLink(formatted) ? { is_disabled: true } : {}),
-      ...(url ? { url } : {}),
-      ...(url && given.prefer_small_media === true
+      ...(disabled && link ? { is_disabled: true } : {}),
+      ...(url ? { url: checkLink(url).url ?? url } : {}),
+      ...(chosen && given.prefer_small_media === true
         ? { prefer_small_media: true }
         : {}),
-      ...(url && given.prefer_large_media === true
+      ...(chosen && given.prefer_large_media === true
         ? { prefer_large_media: true }
         : {}),
       ...(given.show_above_text === true ? { show_above_text: true } : {}),
@@ -8381,9 +8407,14 @@ export async function startTestServer({
     return Object.keys(options).length > 0 ? options : null;
   }
 
-  /** Whether a text has a link a preview could show (TDLib get_first_url). */
-  function hasPreviewLink({ text, entities }) {
-    return entities.some((entity) => {
+  /** The URL a request gives its link preview, or "" without one. */
+  function previewUrl({ link_preview_options: given }) {
+    return given?.is_disabled === true ? "" : String(given?.url ?? "");
+  }
+
+  /** The link a text's preview shows, or "" (TDLib get_first_url). */
+  function previewLink({ text, entities }) {
+    for (const entity of entities) {
       const url =
         entity.type === "url" && entity.length > 4
           ? text.slice(entity.offset, entity.offset + entity.length)
@@ -8391,14 +8422,17 @@ export async function startTestServer({
             ? String(entity.url ?? "")
             : "";
       const scheme = url.slice(0, 8).toLowerCase();
-      return (
+      if (
         url !== "" &&
         !["ton:", "ftp:", "tonsite:"].includes(scheme) &&
         !scheme.startsWith("tg:") &&
         // A bare domain gets no preview.
         (entity.type !== "url" || /[/?#]/.test(url))
-      );
-    });
+      ) {
+        return url;
+      }
+    }
+    return "";
   }
 
   /**
@@ -8428,6 +8462,25 @@ export async function startTestServer({
           : {}),
       };
     };
+  }
+
+  /**
+   * show_caption_above_media, which only a photo, live photo, video or
+   * animation with a caption keeps (Client.cpp add_caption).
+   */
+  function captionAbove(type, input, { caption }) {
+    return caption &&
+      SPOILER_KINDS.has(type) &&
+      isTrue(input.show_caption_above_media)
+      ? { show_caption_above_media: true }
+      : {};
+  }
+
+  /** has_media_spoiler, for the same kinds (Client.cpp add_media_spoiler). */
+  function mediaSpoiler(type, input) {
+    return SPOILER_KINDS.has(type) && isTrue(input.has_spoiler)
+      ? { has_media_spoiler: true }
+      : {};
   }
 
   function formatOrFail(text, parseMode, entities) {
@@ -8691,9 +8744,6 @@ export async function startTestServer({
         "Wrong live location proximity alert radius specified",
       );
     }
-    const held = Number.isFinite(accuracy)
-      ? Math.ceil(Math.min(Math.max(accuracy, 0), 1500))
-      : 0;
     return {
       latitude,
       longitude,
@@ -8704,8 +8754,17 @@ export async function startTestServer({
             ...(radius > 0 ? { proximity_alert_radius: radius } : {}),
           }
         : {}),
-      ...(held > 0 ? { horizontal_accuracy: held } : {}),
+      ...accuracyField(accuracy),
     };
+  }
+
+  /**
+   * horizontal_accuracy as Telegram keeps it: whole meters, rounded up, and at
+   * most 1500; none for nothing or less (Location.cpp fix_accuracy).
+   */
+  function accuracyField(meters) {
+    if (!Number.isFinite(meters) || meters <= 0) return {};
+    return { horizontal_accuracy: Math.ceil(Math.min(meters, 1500)) };
   }
 
   /**
@@ -8848,7 +8907,13 @@ export async function startTestServer({
       if (type === "video_note" && meta.length > 640) {
         throw new TelegramError(400, "Bad Request: wrong video note length");
       }
-      return { ...mediaFields(file.kind, file), ...fields };
+      if (type === "photo") requirePhoto(p, p.photo);
+      return {
+        ...mediaFields(file.kind, file),
+        ...fields,
+        ...captionAbove(file.kind, p, fields),
+        ...mediaSpoiler(file.kind, p),
+      };
     });
   }
 
@@ -8930,6 +8995,13 @@ export async function startTestServer({
   /** Changing a chat's title, description or photo needs can_change_info. */
   /** `change` names the call in TDLib's text, e.g. "change chat title". */
   function requireInfoRight(chat, caller, change) {
+    if (chat.type === "private") {
+      const what = change.split(" ").at(-1);
+      throw new TelegramError(
+        400,
+        `Bad Request: can't change private chat ${what}`,
+      );
+    }
     requireRight(
       chat,
       caller,
@@ -9066,8 +9138,9 @@ export async function startTestServer({
   function sendBusinessMessage(p, caller, read) {
     const markup = inlineMarkup(p.reply_markup);
     const { connection, userId } = businessReplyChat(p, caller);
+    const keyboard = checkedMarkup(markup);
     const fields = read();
-    requireButtonData(markup);
+    requireButtonData(keyboard);
     return addBusinessMessage(
       connection,
       userId,
@@ -9379,7 +9452,7 @@ export async function startTestServer({
    * edits a business chat.
    */
   function editMessage(p, caller, kind, apply) {
-    const markup = inlineMarkup(p.reply_markup);
+    const given = inlineMarkup(p.reply_markup);
     let entry;
     if (p.business_connection_id) {
       entry = businessEditEntry(p, caller, kind);
@@ -9392,6 +9465,7 @@ export async function startTestServer({
       requireEditable(chat, entry, caller, kind);
       requireEditableContent(entry, kind);
     }
+    const markup = checkedMarkup(given);
     requireButtonData(markup);
     const edited = editedMessage(entry.message, markup, apply);
     const same = (message) =>
@@ -9436,8 +9510,9 @@ export async function startTestServer({
    */
   function editEphemeralMessage(p, caller, apply, markupOnly = false) {
     const receiverId = userIdParam(p.receiver_user_id, "receiver_user_id");
-    const markup = inlineMarkup(p.reply_markup);
+    const given = inlineMarkup(p.reply_markup);
     const entry = ownEphemeralMessage(p, caller, receiverId);
+    const markup = checkedMarkup(given);
     requireButtonData(markup);
     entry.message = editedMessage(entry.message, markup, apply);
     messageRewrites += 1;
@@ -9535,7 +9610,12 @@ export async function startTestServer({
       const formatted = caption();
       delete message.caption;
       delete message.caption_entities;
-      Object.assign(message, formatted);
+      delete message.show_caption_above_media;
+      Object.assign(
+        message,
+        formatted,
+        captionAbove(contentType(message), p, formatted),
+      );
     };
   }
 
@@ -9551,7 +9631,12 @@ export async function startTestServer({
    */
   function ephemeralTextEdit(read) {
     return (message) => {
-      const { text = "", entities, link_preview_options } = read();
+      const {
+        text = "",
+        entities,
+        link_preview_options,
+        above = false,
+      } = read();
       const type = contentType(message);
       if (type === "text" || type === "rich_message") {
         if (!text) return;
@@ -9571,10 +9656,16 @@ export async function startTestServer({
       }
       delete message.caption;
       delete message.caption_entities;
+      delete message.show_caption_above_media;
       if (text) {
         Object.assign(message, {
           caption: text,
           ...(entities ? { caption_entities: entities } : {}),
+          ...captionAbove(
+            type,
+            { show_caption_above_media: above },
+            { caption: text },
+          ),
         });
       }
     };
@@ -9695,6 +9786,8 @@ export async function startTestServer({
           );
         }
       }
+      if (type === "photo") requirePhoto(p, input.media);
+      if (type === "live_photo") requirePhoto(p, input.photo);
       delete message.text;
       delete message.rich_message;
       delete message.entities;
@@ -9702,10 +9795,15 @@ export async function startTestServer({
       for (const kind of MEDIA_KINDS) delete message[kind];
       delete message.caption;
       delete message.caption_entities;
+      delete message.show_caption_above_media;
+      delete message.has_media_spoiler;
+      const kind = type === "live_photo" ? type : file.kind;
       Object.assign(
         message,
-        mediaFields(type === "live_photo" ? type : file.kind, file, photo),
+        mediaFields(kind, file, photo),
         formatted,
+        captionAbove(kind, input, formatted),
+        mediaSpoiler(kind, input),
       );
     };
   }
@@ -12836,7 +12934,7 @@ export async function startTestServer({
         "file_id names a chat photo, which no message carries",
       );
     }
-    const view = fileView(held.file);
+    const view = fileView(held.file.whole ?? held.file);
     return view.kind === "live_photo" ? { ...view, kind: "video" } : view;
   }
 

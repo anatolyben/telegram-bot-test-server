@@ -8,6 +8,7 @@ import {
   parseMarkdown,
   parseMarkdownV2,
 } from "../src/formatting.js";
+import { png } from "./fixtures/png.js";
 
 const TOKEN = "123456:TEST";
 const GROUP = -1001000000001;
@@ -46,7 +47,7 @@ describe("HTML", () => {
       entities: [
         { type: "bold", offset: 0, length: 9 },
         { type: "italic", offset: 5, length: 4 },
-        { type: "text_link", offset: 16, length: 4, url: "https://e.com" },
+        { type: "text_link", offset: 16, length: 4, url: "https://e.com/" },
         { type: "code", offset: 21, length: 1 },
       ],
     });
@@ -134,7 +135,7 @@ describe("Markdown (legacy)", () => {
         { type: "bold", offset: 0, length: 1 },
         { type: "italic", offset: 2, length: 1 },
         { type: "code", offset: 4, length: 1 },
-        { type: "text_link", offset: 6, length: 1, url: "https://e.com" },
+        { type: "text_link", offset: 6, length: 1, url: "https://e.com/" },
       ],
     });
     expect(() => parseMarkdown("*open")).toThrow(
@@ -960,7 +961,7 @@ describe("bot sends", () => {
     });
   });
 
-  it("shows link preview options that differ from the defaults", async () => {
+  it("shows the URL of a bot's link preview, and the options that differ from the defaults", async () => {
     const { api } = await setup();
     const send = (text, options) =>
       api("sendMessage", {
@@ -983,11 +984,33 @@ describe("bot sends", () => {
       prefer_large_media: true,
       show_above_text: true,
     });
-    for (const unchanged of [
-      await send("no link here", { is_disabled: true }),
-      await send("see https://example.com/c", { prefer_small_media: true }),
+    // What Telegram answered, recorded by test/live.test.js's calls.
+    for (const [text, options, shown] of [
+      ["no link here", { is_disabled: true }, undefined],
+      ["no link here", undefined, undefined],
+      ["example.com", undefined, undefined],
+      ["tg://resolve?domain=telegram", undefined, undefined],
+      ["example.com/a", undefined, { url: "http://example.com/a" }],
+      ["HTTPS://Example.COM/A", undefined, { url: "https://example.com/A" }],
+      [
+        "https://no-such-host.invalid/a https://example.com/",
+        undefined,
+        { url: "https://no-such-host.invalid/a" },
+      ],
+      [
+        "https://example.com/",
+        { prefer_small_media: true },
+        { url: "https://example.com/" },
+      ],
+      [
+        "https://example.com/",
+        { show_above_text: true },
+        { url: "https://example.com/", show_above_text: true },
+      ],
+      ["x", { url: "example.com" }, { url: "http://example.com/" }],
     ]) {
-      expect(unchanged.result).not.toHaveProperty("link_preview_options");
+      const { result } = await send(text, options);
+      expect(result.link_preview_options, text).toEqual(shown);
     }
     const legacy = await api("sendMessage", {
       chat_id: GROUP,
@@ -1009,7 +1032,9 @@ describe("bot sends", () => {
       message_id: chosen.result.message_id,
       text: "read https://example.com/f",
     });
-    expect(reset.result).not.toHaveProperty("link_preview_options");
+    expect(reset.result.link_preview_options).toEqual({
+      url: "https://example.com/f",
+    });
   });
 
   it("replies to a forum topic's creation message by default", async () => {
@@ -1149,6 +1174,103 @@ describe("formatting contract regressions", () => {
     ]);
   });
 
+  // What Telegram answered, recorded by test/live.test.js's calls.
+  it.each([
+    ["<b>aa<i>bb</i>cc</b>", "bold 0+2, bold 2+4, italic 2+2"],
+    ["<i>aa<b>bb</b></i>", "italic 0+2, bold 2+2, italic 2+2"],
+    ["<b>a</b><b>b</b><i>c</i>", "bold 0+2, italic 2+1"],
+    [
+      "<b>a<i>b<u>c</u>d</i>e</b>",
+      "bold 0+1, bold 1+1, italic 1+1, bold 2+3, italic 2+2, underline 2+1",
+    ],
+    [
+      "<b>a<i>b<code>c</code>d</i>e</b>",
+      "bold 0+1, bold 1+1, italic 1+1, code 2+1, bold 3+2, italic 3+1",
+    ],
+    [
+      '<blockquote><b>a<i>b<a href="https://example.com/">c</a>d</i></b></blockquote>',
+      "blockquote 0+4, bold 0+1, bold 1+1, italic 1+1, text_link 2+1, bold 2+1, italic 2+1, bold 3+1, italic 3+1",
+    ],
+    [
+      "<b>a <i>example.com</i> b</b>",
+      "bold 0+2, url 2+11, bold 2+11, italic 2+11, bold 13+2",
+    ],
+  ])("splits the styles of %s as Telegram does", async (text, expected) => {
+    const { api } = await setup();
+    const { result } = await api("sendMessage", {
+      chat_id: GROUP,
+      text,
+      parse_mode: "HTML",
+    });
+    expect(
+      result.entities
+        .map(({ type, offset, length }) => `${type} ${offset}+${length}`)
+        .join(", "),
+    ).toBe(expected);
+  });
+
+  // What Telegram answered, recorded by test/live.test.js's calls.
+  it.each([
+    [
+      "HTML",
+      '<a href="https://example.com">a</a> <a href="EXAMPLE.com">b</a> <a href="nope">c</a>',
+      "a b c",
+      ["0 https://example.com/", "2 http://example.com/"],
+    ],
+    [
+      "HTML",
+      "<a>example.com/a</a> <a>nope</a>",
+      "example.com/a nope",
+      ["0 http://example.com/a"],
+    ],
+    [
+      "MarkdownV2",
+      "[a](https://example.com) [b](nope) [example\\.com/a] [nope]",
+      "a b example.com/a nope",
+      ["0 https://example.com/", "4 http://example.com/a"],
+    ],
+    [
+      "Markdown",
+      "[a](https://example.com) [b](nope) [example.com/a] [nope]",
+      "a b example.com/a nope",
+      ["0 https://example.com/", "4 http://example.com/a"],
+    ],
+  ])(
+    "rewrites or drops the links of %s %s",
+    async (mode, given, text, links) => {
+      const { api } = await setup();
+      const { result } = await api("sendMessage", {
+        chat_id: GROUP,
+        text: given,
+        parse_mode: mode,
+      });
+      expect(result.text).toBe(text);
+      expect(
+        result.entities.map(({ type, offset, url }) => {
+          expect(type).toBe("text_link");
+          return `${offset} ${url}`;
+        }),
+      ).toEqual(links);
+    },
+  );
+
+  it("splits explicit styles that cross", async () => {
+    const { api } = await setup();
+    const { result } = await api("sendMessage", {
+      chat_id: GROUP,
+      text: "abcdef",
+      entities: [
+        { type: "bold", offset: 0, length: 4 },
+        { type: "italic", offset: 2, length: 4 },
+      ],
+    });
+    expect(result.entities).toEqual([
+      { type: "bold", offset: 0, length: 2 },
+      { type: "italic", offset: 2, length: 4 },
+      { type: "bold", offset: 2, length: 2 },
+    ]);
+  });
+
   it("rejects crossed Markdown delimiters without posting", async () => {
     const { server, api } = await setup();
     const before = await server.getMessages(GROUP);
@@ -1233,7 +1355,7 @@ describe("formatting contract regressions", () => {
     const { server, api } = await setup();
     const form = new FormData();
     form.append("chat_id", String(GROUP));
-    form.append("photo", new Blob(["photo"]), "photo.jpg");
+    form.append("photo", new Blob([png(8, 8)]), "photo.jpg");
     form.append("caption", "<b>old</b>");
     form.append("parse_mode", "HTML");
     const sent = await (

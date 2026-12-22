@@ -261,6 +261,15 @@ update it got. If that user never wrote to the bot, the chat is empty: `getChat`
 the like (`Client::check_message`). For anyone else the call gets `400 Bad Request: chat not found`
 (`TdOnCheckChatCallback`).
 
+A method for groups and channels finds the private chat too, and refuses it in its own words:
+`can't ban members in private chats`, `can't change private chat title` (`photo`, `description`,
+`permissions`), `can't invite members to a private chat`, `the chat can't have join requests`,
+`there are no administrators in the private chat`, or `method is available only in …`.
+`getChatMemberCount` answers 2, and `getChatMember` shows the user and the bot each as a `member`,
+and anyone else as `member not found`. `getChat` shows a user with `can_send_gift`, every gift type
+accepted, as an account has it until its owner chooses otherwise, and any chat with the
+`accent_color_id` of one that chose no color, its id modulo 7.
+
 ### Privacy mode
 
 A bot can run in privacy mode (`privacyMode`, off by default), as BotFather sets it. In a group or
@@ -422,7 +431,8 @@ for any deletion. "All topics except for the "General" topic can be deleted"
 ([forums][forum-docs]), but no source gives Telegram's answer to deleting it, so that call is
 reported as unimplemented.
 `unpinAllForumTopicMessages` and `unpinAllGeneralForumTopicMessages` unpin a topic's messages with
-the pinning right; a chat with no topics fails with `chat doesn't have topics`.
+the pinning right; a chat with no topics fails with `chat doesn't have topics`, except a private
+one, where either unpins every message, whatever topic it names.
 
 Not modeled: a custom emoji topic icon. `createForumTopic` and `editForumTopic` with one get the
 answer to a method this server lacks.
@@ -765,10 +775,10 @@ may have an `explanation`, formatted with `explanation_parse_mode` or `explanati
 sees them and the explanation in the poll, in forwards, replies and pins too: the bot that sent it
 itself, not as a forward, or a bot in a private chat
 ([Poll](https://core.telegram.org/bots/api#poll)). Once it is closed every bot sees them. `stopPoll`
-closes a poll once; a poll in a message the bot can't edit (see [Editing](#editing)) fails with
-`poll can't be stopped`. The bot that stopped it and the bot that sent it then get the closed poll
-as a `poll` update, as [Update](https://core.telegram.org/bots/api#update) says. A channel takes
-anonymous polls only (`non-anonymous polls can't be sent to channel chats`).
+closes a poll once; a closed poll, or one in a message the bot can't edit (see [Editing](#editing)),
+fails with `poll can't be stopped`. The bot that stopped it and the bot that sent it then get the
+closed poll as a `poll` update, as [Update](https://core.telegram.org/bots/api#update) says. A
+channel takes anonymous polls only (`non-anonymous polls can't be sent to channel chats`).
 
 Members vote with the `vote` test action, checked as Telegram's app checks a vote (TDLib's
 `set_poll_answer`): a closed poll, more than one option in a single-answer poll, an option that
@@ -813,9 +823,24 @@ or animation's `width`, `height` and `duration`, a video note's `length`, an aud
 `performer`, an uploaded sticker's `emoji`, capped as the Bot API caps them (sizes at 10000,
 durations at a day). A video note's `length` over 640 then fails with `wrong video note length`, as
 in TDLib. What the sender leaves out gets a stand-in (1280x720, one second). An animation also
-carries `document`. A photo has one size: its image's, read from a PNG, GIF or JPEG header and
-scaled down to fit 2560x2560, Telegram's largest, or 800x800 when the header cannot be read.
-Telegram also lists smaller sizes. A contact keeps its `vcard`. A location with `live_period` is a
+carries `document`. A contact keeps its `vcard`.
+
+A photo lists its sizes as Telegram does, smallest first: one for each box of 90, 320, 800 and 1280
+pixels smaller than the image, then the image itself, or the image scaled to 2560 when it is larger.
+Each is scaled from the next larger one, with halves rounded down, so 1281x720 comes as 90x51,
+320x180, 800x449, 1280x719 and 1281x720. The image's size is read from its header, and is 800x800
+when that cannot be read. Each size has its own `file_id`, and sending any of them sends the whole
+photo. This server does not scale images: a smaller size downloads as the whole one, and its
+`file_size` is only its share of the bytes. A chat's new photo and a user's profile photos have one
+size here. A photo, live photo, video or animation keeps `has_spoiler` as `has_media_spoiler`, and
+`show_caption_above_media` while it has a caption; an edit that does not repeat
+`show_caption_above_media` puts the caption below again.
+
+Telegram moves the coordinates a bot sends by up to a few meters: 48.85, 2.35 comes back as
+48.850013, 2.350002. No rule for it was found, so this server returns them as they were given;
+compare them with a tolerance. `horizontal_accuracy` is held to 1500 meters and rounded up to whole
+meters. A venue may lack its `title` or `address`, which are then empty, and keeps its Foursquare or
+Google `id` and `type`, Foursquare's if both are given. A location with `live_period` is a
 live location with its `heading` and `proximity_alert_radius`, refused out of Telegram's ranges, and
 off the map with `invalid live location specified`. Coordinates are read by their leading number
 (`12abc` is 12, and text without one is 0), and a point off the map is refused only after the chat
@@ -845,17 +870,23 @@ this server does not fetch it and stores a one-byte file instead. A file sent ag
 a photo cannot stand in for any other kind, nor any other kind for a photo
 (`can't use file of type Photo as Document`), and a document, video or the like sent by another
 method stays what it was; a live photo's video sent on its own is a video. `getFile`'s `file_path`
-starts with the directory TDLib keeps that kind of file in, such as `photos/`, `voice/` or `music/`.
+starts with the directory TDLib keeps that kind of file in, such as `photos/`, `voice/` or `music/`,
+and ends with the extension of the file's name, if it was given a name. An empty upload fails with
+`file must be non-empty`.
 The control API shows messages with the first bot's file_ids. A member posts an earlier file again
 by any bot's file_id for it (`fileId`): the message keeps its kind, `file_unique_id` and what its
 first sender said, and needs the permission for that kind. A new upload of the same bytes is a new
 file with a new `file_unique_id`.
 
 A bot uploads photos of up to 10 MB and other files of up to 50 MB, and a photo's sides add up to at
-most 10000 with a ratio of at most 20, as the Bot API docs say; an image whose header this server
-cannot read passes. Unverified: the errors, here `Request Entity Too Large` (413) and
-`PHOTO_INVALID_DIMENSIONS`, which bots report. `getFile` on a file over 20 MB fails with
-`file is too big`, as in the Bot API server.
+most 10000 with a ratio of at most 20, as the Bot API docs say, or it fails with
+`PHOTO_INVALID_DIMENSIONS`. A photo must be a JPEG, PNG, GIF, WebP or BMP image or an MP4 video, or
+it fails with `IMAGE_PROCESS_FAILED`; Telegram takes no HEIC, AVIF, TIFF or SVG, and no PNG cut
+short. Only the headers are read here, so an image damaged inside passes. An album's error names the
+item: `failed to send message #2 with the error message "IMAGE_PROCESS_FAILED"`. What a test posts
+as a person's photo, and a chat's photo, may be any bytes. Unverified: the error for too many bytes,
+here `Request Entity Too Large` (413), which bots report. `getFile` on a file over 20 MB
+fails with `file is too big`, as in the Bot API server.
 
 Telegram's docs: [sending files](https://core.telegram.org/bots/api#sending-files).
 
@@ -875,6 +906,13 @@ request is read, before the chat is looked up; the length of `callback_data` onl
 message checks. Sends, business sends, edits, ephemeral edits and `stopPoll` all check this, and a
 send checks `inline_keyboard` even when a reply `keyboard` sent with it wins. `stopPoll` does not
 put its keyboard on the message here.
+
+A button's URL is checked and rewritten as TDLib does it: `example.com` comes back as
+`http://example.com/`, and a host without a dot, `http://localhost:3000` included, fails with
+`inline keyboard button URL 'http://localhost:3000' is invalid: Wrong HTTP URL`. `web_app` and
+`login_url` take only HTTPS links. A `tg://user?id=` link to a user this server does not know fails
+with `BUTTON_USER_INVALID`. The URLs are checked once the chat, and a reply's or an edit's message,
+are found, and before the text's length.
 
 ### Callback queries
 
@@ -977,7 +1015,14 @@ the explicit entities are ignored; `none` (in any letter case) sends the text as
 unknown mode fails with `unsupported parse_mode`. The stored response has plain text and UTF-16
 entity offsets. Formatting also applies to album captions, media edits, copy captions, reply quotes
 and business text sends. Links, mentions, commands, hashtags and cashtags can be detected inside
-styles; code, pre and explicit links suppress overlapping automatic detection.
+styles; code, pre and explicit links suppress overlapping automatic detection. Nested or crossing
+styles come back split where the inner one starts, so `<b>a<i>b</i>c</b>` is bold `a`, bold `bc`
+and italic `b`.
+
+A link in `parse_mode` text comes back as Telegram rewrites it: `https://example.com` as
+`https://example.com/` and `example.com` as `http://example.com/`. A URL Telegram does not take,
+such as one whose host has no dot, leaves the text without a link, where explicit `entities` fail. A
+link without a URL, `<a>example.com</a>` or `[example.com]`, links to its text.
 
 The tests cover malformed markup, crossed Markdown delimiters, invalid entity ranges
 (including surrogate-pair boundaries), style splitting around code, and overlapping blockquote
@@ -1053,9 +1098,13 @@ see [ReplyParameters](https://core.telegram.org/bots/api#replyparameters).
 
 ### Link previews
 
-A text message carries `link_preview_options` when the options sent or edited with it differ from
-the defaults, kept as Telegram keeps them: `is_disabled` only when the text has a link, and
-`prefer_small_media` or `prefer_large_media` only with a `url`. No link previews are generated.
+A bot's text message carries `link_preview_options` with the `url` its preview is for: the one the
+bot gave, or else the text's first link, also when that page has no preview. The URL comes back as
+Telegram rewrites it (`example.com/a` as `http://example.com/a`). A bare domain, such as
+`example.com`, and a `tg://` link get none. The other options are kept as Telegram keeps them:
+`is_disabled` only when the text has a link, and `prefer_small_media` or `prefer_large_media` only
+with a `url` the bot gave. No link previews are generated. Not modeled: the `url` a bot also sees on
+a person's message whose link Telegram's app gave a preview.
 
 ### Uploaded documents
 

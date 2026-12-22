@@ -36,7 +36,8 @@ export function announceViewer({ url, name, port }) {
         url,
         name: name ?? null,
         pid: process.pid,
-        startedAt: Date.now(),
+        // Finer than a millisecond, in which two servers can start.
+        startedAt: performance.timeOrigin + performance.now(),
       }),
     );
   } catch {

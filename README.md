@@ -541,8 +541,8 @@ await server.post(GROUP, bob, {
   entities: [{ type: "phone_number", offset: 5, length: 15 }],
 });
 const first = await server.post(GROUP, bob, { photo });
-const [size] = (await server.getMessage(GROUP, first)).message.photo;
-await server.post(GROUP, bob, { fileId: size.file_id }); // the same file_unique_id
+const { photo: sizes } = (await server.getMessage(GROUP, first)).message;
+await server.post(GROUP, bob, { fileId: sizes.at(-1).file_id }); // the same file_unique_id
 ```
 
 People promote and demote members as in Telegram's apps: the owner, or an administrator with
@@ -1751,6 +1751,17 @@ How the server follows Telegram, rule by rule, with Telegram's error texts, is i
 pnpm install
 pnpm test
 ```
+
+`test/live.test.js` makes the same calls to this server and to Telegram and compares the answers.
+`pnpm test` skips it unless you name a bot made only for this and a user who has sent it `/start`:
+
+```sh
+TELEGRAM_LIVE_TOKEN=<token> TELEGRAM_LIVE_CHAT_ID=<user id> pnpm vitest run test/live.test.js
+```
+
+It covers what a bot does on its own in a private chat: text, photos, documents, albums, locations,
+polls, reactions, copies, forwards, pins, edits and inline keyboards. It does not cover groups,
+updates, or video and audio files.
 
 `pnpm bench`, `node bench/reuse.mjs` and `node --expose-gc bench/scaling.mjs` measure the server.
 The scaling benchmark accepts `BENCH_HISTORY`, `BENCH_MESSAGES`, `BENCH_OBSERVERS` and

@@ -6,6 +6,8 @@
  * in docs/telegram-behavior.md.
  */
 
+import { checkLink, linkUserId } from "./links.js";
+
 export class FormattingError extends Error {}
 
 const utf8Length = (text) => Buffer.byteLength(text, "utf8");
@@ -29,9 +31,10 @@ function sortEntities(entities) {
 }
 
 // TDLib MessageEntity.cpp: fix_entities, split_entities, merge_new_entities.
-// Styles merge per type and split at continuous/blockquote boundaries; code,
-// pre and date_time (TDLib's pre entities) exclude styles. Overlapping
-// continuous entities and quotes are pruned.
+// Styles of one type merge, and all open styles split where another style, a
+// continuous entity or a quote starts and where the last two end; code, pre
+// and date_time (TDLib's pre entities) exclude styles. Overlapping continuous
+// entities and quotes are pruned.
 const STYLES = new Set([
   "bold",
   "italic",
@@ -70,6 +73,55 @@ function nonOverlapping(entities) {
     return true;
   });
 }
+/**
+ * TDLib's split_entities: the styles, sorted, cut around the sorted other
+ * entities. So "<b>a<i>b</i>c</b>" is bold "a", bold "bc" and italic "b".
+ */
+function splitStyles(styles, others) {
+  // The styles open at this point, by type: where each starts and ends.
+  const open = new Map();
+  const result = [];
+  let next = 0;
+  const flush = (offset) => {
+    for (const type of STYLES) {
+      const style = open.get(type);
+      if (!style || style.start >= offset) continue;
+      const end = Math.min(style.end, offset);
+      result.push({ type, offset: style.start, length: end - style.start });
+      if (style.end <= offset) open.delete(type);
+      else style.start = offset;
+    }
+  };
+  const addUntil = (offset) => {
+    for (; next < styles.length && styles[next].offset < offset; next += 1) {
+      const style = styles[next];
+      const same = open.get(style.type);
+      if (same && style.offset <= same.end) {
+        same.end = Math.max(same.end, endOf(style));
+      } else {
+        flush(style.offset);
+        open.set(style.type, { start: style.offset, end: endOf(style) });
+      }
+    }
+    flush(offset);
+  };
+  const nested = [];
+  const moveTo = (offset) => {
+    while (nested.length > 0 && offset >= endOf(nested.at(-1))) {
+      const inner = nested.pop();
+      const kept = result.length;
+      addUntil(endOf(inner));
+      if (CODE.has(inner.type)) result.length = kept;
+    }
+    addUntil(offset);
+  };
+  for (const other of others) {
+    moveTo(other.offset);
+    nested.push(other);
+  }
+  moveTo(Infinity);
+  return result;
+}
 function normalizeEntities(entities) {
   const quotes = nonOverlapping(
     entities.filter((entity) => QUOTES.has(entity.type)),
@@ -86,45 +138,10 @@ function normalizeEntities(entities) {
     ),
   );
   const base = sortEntities([...quotes, ...continuous]);
-  const styles = [];
-  for (const type of STYLES) {
-    const merged = [];
-    for (const entity of sortEntities(
-      entities.filter((entry) => entry.type === type),
-    )) {
-      const previous = merged.at(-1);
-      if (previous && entity.offset <= endOf(previous)) {
-        previous.length =
-          Math.max(endOf(previous), endOf(entity)) - previous.offset;
-      } else merged.push({ ...entity });
-    }
-    for (const entity of merged) {
-      const boundaries = [
-        ...new Set([
-          entity.offset,
-          endOf(entity),
-          ...base.flatMap((other) =>
-            [other.offset, endOf(other)].filter(
-              (offset) => entity.offset < offset && offset < endOf(entity),
-            ),
-          ),
-        ]),
-      ].sort((a, b) => a - b);
-      for (let i = 1; i < boundaries.length; i++) {
-        const piece = {
-          type,
-          offset: boundaries[i - 1],
-          length: boundaries[i] - boundaries[i - 1],
-        };
-        if (
-          !continuous.some(
-            (other) => CODE.has(other.type) && intersects(piece, other),
-          )
-        )
-          styles.push(piece);
-      }
-    }
-  }
+  const styles = splitStyles(
+    sortEntities(entities.filter((entity) => STYLES.has(entity.type))),
+    base,
+  );
   return sortEntities([...base, ...styles]);
 }
 function validateRanges(text, entities) {
@@ -162,17 +179,20 @@ function validateRanges(text, entities) {
   }
 }
 
-function linkEntity(url, offset, length) {
-  const mention = /^tg:\/\/user\?id=(\d+)$/.exec(url);
-  if (mention) {
-    return {
-      type: "text_mention",
-      offset,
-      length,
-      user: { id: Number(mention[1]) },
-    };
+/**
+ * The entities a link in parse_mode text makes: a mention for a user's link,
+ * else a text link with the URL as Telegram rewrites it, or none for a URL it
+ * does not take (LinkManager::get_checked_link).
+ */
+function linkEntities(url, offset, length) {
+  const id = linkUserId(url);
+  if (id !== null) {
+    return [{ type: "text_mention", offset, length, user: { id } }];
   }
-  return { type: "text_link", offset, length, url };
+  const checked = checkLink(url);
+  return checked.error
+    ? []
+    : [{ type: "text_link", offset, length, url: checked.url }];
 }
 
 /**
@@ -388,6 +408,10 @@ export function parseHtml(input) {
             });
           }
         }
+      } else if (open.name === "a") {
+        // Without an href, the text is the URL.
+        const url = open.entity.href || text.slice(open.offset);
+        entities.push(...linkEntities(url, open.offset, length));
       } else if (open.entity) {
         entities.push({ ...open.entity, offset: open.offset, length });
       }
@@ -403,8 +427,7 @@ export function parseHtml(input) {
     const attributes = parseAttributes(tag.slice(name.length), byteOffset);
     let entity = { type: HTML_TAGS[name] };
     if (name === "a") {
-      if (!attributes.href) entity = null;
-      else entity = linkEntity(attributes.href, 0, 0);
+      entity = { type: "text_link", href: attributes.href };
     } else if (name === "span") {
       if (attributes.class !== "tg-spoiler")
         fail(
@@ -609,12 +632,24 @@ export function parseMarkdownV2(input) {
         input[index + 1] !== "("
       )
         fail("The entity must contain a tg://emoji or tg://time URL");
-      if (top < 0 || top !== open.length - 1 || input[index + 1] !== "(") {
+      if (top < 0 || top !== open.length - 1) {
         fail(
           `Character ']' is reserved and must be escaped with the preceding '\\'`,
         );
       }
       const [entry] = open.splice(top, 1);
+      if (input[index + 1] !== "(") {
+        // Without a URL, the text is the URL.
+        entities.push(
+          ...linkEntities(
+            text.slice(entry.offset),
+            entry.offset,
+            text.length - entry.offset,
+          ),
+        );
+        index += 1;
+        continue;
+      }
       let close = index + 2;
       let url = "";
       while (close < input.length && input[close] !== ")") {
@@ -630,7 +665,7 @@ export function parseMarkdownV2(input) {
         if (!entity) fail("Invalid tg://emoji or tg://time URL specified");
         entities.push({ ...entity, offset: entry.offset, length });
       } else {
-        entities.push(linkEntity(url, entry.offset, length));
+        entities.push(...linkEntities(url, entry.offset, length));
       }
       index = close + 1;
       continue;
@@ -722,14 +757,24 @@ export function parseMarkdown(input) {
       continue;
     }
     if (char === "[") {
-      const match = /^\[([^\]]*)\]\(([^)]*)\)/.exec(input.slice(index));
-      if (!match)
+      const close = input.indexOf("]", index + 1);
+      if (close < 0)
         fail(
           `Can't find end of the entity starting at byte offset ${byteOffset(index)}`,
         );
-      entities.push(linkEntity(match[2], text.length, match[1].length));
-      text += match[1];
-      index += match[0].length;
+      const body = input.slice(index + 1, close);
+      index = close + 1;
+      // A link without text is none, and what follows it stays text.
+      if (body === "") continue;
+      let url = body;
+      if (input[index] === "(") {
+        // A URL without its ")" goes on to the end.
+        const end = input.indexOf(")", index);
+        url = input.slice(index + 1, end < 0 ? undefined : end);
+        index = end < 0 ? input.length : end + 1;
+      }
+      entities.push(...linkEntities(url, text.length, body.length));
+      text += body;
       continue;
     }
     text += char;

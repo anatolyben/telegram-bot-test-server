@@ -2,12 +2,13 @@ import http from "node:http";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { startTestServer } from "../src/index.js";
+import { png } from "./fixtures/png.js";
 
 const TOKEN = "123456:TEST-TOKEN";
 const SECOND_TOKEN = "654321:SECOND-TOKEN";
 const GROUP = -1001000000001;
 const OWNER = 5000000001;
-const PHOTO = Buffer.from("fake-jpeg-bytes");
+const PHOTO = png(8, 8);
 
 const cleanups = [];
 afterEach(async () => {
@@ -924,7 +925,7 @@ describe("polls, forwards and media", () => {
     expect((await stop()).result.is_closed).toBe(true);
     expect(await stop()).toMatchObject({
       status: 400,
-      description: "Bad Request: poll has already been closed",
+      description: "Bad Request: poll can't be stopped",
     });
   });
 
@@ -1092,7 +1093,7 @@ describe("polls, forwards and media", () => {
       }),
     ).toMatchObject({
       status: 400,
-      description: "Bad Request: poll has already been closed",
+      description: "Bad Request: poll can't be stopped",
     });
   });
 
@@ -1440,13 +1441,6 @@ describe("polls, forwards and media", () => {
   it("holds a bot's uploads and downloads to the Bot API's limits", async () => {
     const { fake, api } = await setup();
     const MB = 1024 * 1024;
-    const png = (width, height) => {
-      const bytes = Buffer.alloc(33);
-      bytes.write("\x89PNG", "latin1");
-      bytes.writeUInt32BE(width, 16);
-      bytes.writeUInt32BE(height, 20);
-      return bytes;
-    };
     const send = async (kind, bytes) => {
       const body = new FormData();
       body.append("chat_id", String(GROUP));
@@ -1524,7 +1518,7 @@ describe("polls, forwards and media", () => {
         media: "attach://next",
         caption: "after",
       }),
-      next: Buffer.from("other-jpeg-bytes"),
+      next: png(9, 9),
     });
     expect(replaced.result.caption).toBe("after");
     expect(replaced.result.photo[0].file_id).not.toBe(
@@ -2425,7 +2419,7 @@ describe("each bot is itself", () => {
       },
       setMessageReaction: {
         status: 400,
-        description: "Bad Request: MESSAGE_ID_INVALID",
+        description: "Bad Request: message to react not found",
       },
       forwardMessage: {
         status: 400,
