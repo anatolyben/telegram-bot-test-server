@@ -4980,9 +4980,9 @@ export async function startTestServer({
    * erases it once Telegram no longer accepts the token, but keeps the queue
    * by bot (Client.cpp on_closed, ClientManager.cpp). The manager gets
    * managed_bot. UNVERIFIED: that it also does when it replaced the token
-   * itself.
+   * itself. The promise is of that update's delivery.
    */
-  async function replaceToken(record) {
+  function replaceToken(record) {
     if (record.token === botToken) {
       throw new TelegramError(400, "the first bot's token can't be replaced");
     }
@@ -4993,7 +4993,7 @@ export async function startTestServer({
     record.webhook = null;
     record.subscription = null;
     wakePollers(record);
-    await managedBotChanged(record);
+    return managedBotChanged(record);
   }
 
   /**
@@ -5029,6 +5029,8 @@ export async function startTestServer({
     const user = {
       ...userObject(record),
       photos: record.photos,
+      // Its private chats keep their topics (topicsOf).
+      topicsEnabled: record.topicsEnabled,
       deleted: true,
     };
     users.set(record.id, user);
@@ -5387,9 +5389,13 @@ export async function startTestServer({
       ...entryMarks(),
     };
     chat.messages.set(message.message_id, entry);
-    // The bot's message takes the place of its draft in the same topic.
-    if (chat.type === "private" && from.id === chat.botId) {
-      chat.drafts?.delete(fields.message_thread_id ?? 0);
+    // The bot's message takes the place of its draft in the same topic, and a
+    // message of either side ends the answer the user stopped there. A service
+    // message, such as a topic's new name, does neither.
+    if (chat.type === "private" && contentType(message) !== null) {
+      const thread = fields.message_thread_id ?? 0;
+      if (from.id === chat.botId) chat.drafts?.delete(thread);
+      chat.stoppedDrafts?.delete(thread);
     }
     if (chat.type === "group") viewMessageIds(chat, entry);
     // The last bot to send a message to the group hears general commands
@@ -5940,9 +5946,11 @@ export async function startTestServer({
       return caller.defaultRights[type] ?? defaultRights(undefined, type);
     },
     getManagedBotToken: (p, caller) => managedBot(p, caller).token,
-    replaceManagedBotToken: async (p, caller) => {
+    replaceManagedBotToken: (p, caller) => {
       const record = managedBot(p, caller);
-      await replaceToken(record);
+      // Not awaited: a manager that calls this from its webhook would wait for
+      // an update that waits for the one it is answering.
+      void replaceToken(record);
       return record.token;
     },
     getManagedBotAccessSettings: (p, caller) => {
@@ -8201,9 +8209,9 @@ export async function startTestServer({
    * own (https://core.telegram.org/bots/ai). A later draft replaces it.
    * Elsewhere Telegram answers TEXTDRAFT_PEER_INVALID
    * (https://core.telegram.org/method/messages.setTyping).
-   * UNVERIFIED: a draft the user stopped takes no further changes; Telegram
-   * documents only that the button stops further drafts, and the bot is
-   * answered True here. Two drafts with their own draft_id in one topic,
+   * UNVERIFIED: a draft the user stopped takes no further changes until the
+   * next message in its topic; Telegram documents only that the button stops
+   * further drafts, and the bot is answered True here. Two drafts with their own draft_id in one topic,
    * which "not all Telegram clients" show, replace each other here.
    */
   function sendDraft(p, caller, read) {

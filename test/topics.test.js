@@ -495,6 +495,38 @@ describe("drafts in topics", () => {
     ]);
   });
 
+  it("keeps a draft while the bot creates, renames or pins", async () => {
+    const { server, api, create, say } = await setup();
+    const { message_id: pinned } = (await say("Read this")).result;
+    const topic = await create();
+    const draft = (more) =>
+      api("sendMessageDraft", {
+        chat_id: OWNER,
+        draft_id: 4,
+        text: "a",
+        can_stop: true,
+        ...more,
+      });
+    await draft({});
+    await draft({ message_thread_id: topic });
+    await create("More");
+    await api("pinChatMessage", { chat_id: OWNER, message_id: pinned });
+    expect(await server.getDraft(OWNER)).toMatchObject({ text: "a" });
+    const renamed = await api("editForumTopic", {
+      chat_id: OWNER,
+      message_thread_id: topic,
+      name: "Trip",
+    });
+    expect(renamed.ok).toBe(true);
+    const inside = { threadId: topic };
+    expect(await server.getDraft(OWNER, inside)).toMatchObject({ text: "a" });
+    // Nor does a service message end the answer the user stopped.
+    await server.stopDraft(OWNER);
+    await create("Third");
+    await draft({});
+    expect(await server.getDraft(OWNER)).toBeNull();
+  });
+
   it("ends each draft at its own time, after a restore too", async () => {
     const { server, api, create } = await setup({ clock: { now: 1.8e12 } });
     const topic = await create();
@@ -614,5 +646,25 @@ describe("the viewer", () => {
     const filtered = await read(`?topic=${topic}`);
     expect(filtered.items.at(-1).message.text).toBe("Inside");
     expect(filtered.drafts).toHaveLength(1);
+  });
+
+  it("keeps the topics of a deleted bot's private chat", async () => {
+    const { server, api } = await setup({ ui: true });
+    const { id } = await server.addBot({
+      token: SECOND,
+      username: "second_bot",
+      topicsEnabled: true,
+    });
+    await server.sendDirectMessage(OWNER, "hi", { botId: id });
+    const params = { chat_id: OWNER, name: "Plans" };
+    const { message_thread_id } = (
+      await api("createForumTopic", params, SECOND)
+    ).result;
+    await server.deleteBot(id);
+    const page = await fetch(`${server.viewerUrl}/api/chats/${OWNER}:${id}`);
+    expect((await page.json()).chat).toMatchObject({
+      is_forum: true,
+      topics: [{ message_thread_id, name: "Plans" }],
+    });
   });
 });

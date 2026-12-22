@@ -1119,7 +1119,8 @@ shows it only in the quote (TDLib `RepliedMessageInfo`), which this server leave
 
 `sendMessageDraft` and `sendRichMessageDraft` show the user a message the bot is still writing. It
 is no message: it takes no `message_id` and reaches no message log. It stays for 30 seconds from its
-last change on the server's clock, or until the bot sends a message to the chat. Each
+last change on the server's clock, or until the bot sends a message to the chat; a service message,
+such as a topic's new name, leaves it. Each
 [topic](#topics-in-private-chats) has a draft of its own, which only a message in that topic
 replaces ([live drafts](https://core.telegram.org/bots/ai)). A draft in a topic that does not exist
 is reported as unimplemented, as Telegram alone checks it. `getDraft` reads the draft. An empty text
@@ -1131,7 +1132,8 @@ With `can_stop` the user has a Stop button, which `stopDraft` presses. The bot g
 [`stopped_message_generation`](https://core.telegram.org/bots/api#messagegenerationstopped), with
 the draft's `message_thread_id` if it was in a topic, and the draft goes, or stays for the rest of
 its time with `keep_on_stop`. Unverified: what Telegram does with later changes to a stopped draft;
-here the bot is answered `true` and the user sees none of them. The answer to a `draft_id` of 0,
+here the bot is answered `true` and the user sees none of them until the bot or the user sends the
+next message there, after which the same `draft_id` shows again. The answer to a `draft_id` of 0,
 which must not be 0, is not documented, so it gets the 404 above.
 
 ## Requests and updates

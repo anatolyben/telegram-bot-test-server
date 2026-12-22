@@ -263,6 +263,42 @@ describe("a managed bot's token", () => {
     ]);
   });
 
+  it("is replaced from the manager's webhook without waiting for it", async () => {
+    const { api, create } = await setup();
+    const got = [];
+    const replaced = [];
+    let first;
+    let answered;
+    const second = new Promise((done) => (answered = done));
+    const listener = http.createServer((request, response) => {
+      const chunks = [];
+      request.on("data", (chunk) => chunks.push(chunk));
+      request.on("end", async () => {
+        got.push(JSON.parse(Buffer.concat(chunks).toString()));
+        if (got.length === 1) {
+          const user_id = got[0].managed_bot.bot.id;
+          first = (await api("getManagedBotToken", { user_id })).result;
+          replaced.push(await api("replaceManagedBotToken", { user_id }));
+        }
+        response.end();
+        if (got.length === 2) answered();
+      });
+    });
+    await new Promise((done) => listener.listen(0, "127.0.0.1", done));
+    cleanups.push(() => new Promise((done) => listener.close(done)));
+    await api("setWebhook", {
+      url: `http://127.0.0.1:${listener.address().port}/hook`,
+      allowed_updates: ["managed_bot"],
+    });
+    const { id } = await create();
+    expect(replaced).toEqual([
+      { status: 200, ok: true, result: expect.any(String) },
+    ]);
+    expect(replaced[0].result).not.toBe(first);
+    await second;
+    expect(got.map((update) => update.managed_bot.bot.id)).toEqual([id, id]);
+  });
+
   it("is replaced by the owner, of which the manager hears", async () => {
     const { server, api, updates, create } = await setup();
     const { id, token } = await create();

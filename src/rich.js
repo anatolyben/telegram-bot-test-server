@@ -449,8 +449,10 @@ function detect(text) {
 // ── HTML ────────────────────────────────────────────────────────────────────
 
 // The only named references Telegram decodes in rich messages; any other
-// stays as written.
+// stays as written. Like the other tables below that a bot's words are looked
+// up in, it has no prototype, so that "constructor" is not found in it.
 const NAMED = {
+  __proto__: null,
   lt: "<",
   gt: ">",
   amp: "&",
@@ -540,7 +542,37 @@ function elementEnd(source, tag) {
   return { inner: source.length, end: source.length };
 }
 
+/** What holds a summary or caption of its own, by the name of that. */
+const OWNERS = {
+  summary: ["details"],
+  figcaption: ["figure", "tg-collage", "tg-slideshow"],
+};
+
+/**
+ * The <summary> or <figcaption> of an element with this content, as { start,
+ * from, to, end }: where it and its own content start and end. One in an
+ * element inside that can have its own is that element's.
+ */
+function ownChild(source, name) {
+  for (let index = 0; index < source.length; index++) {
+    if (source[index] !== "<") continue;
+    const tag = tagAt(source, index);
+    if (!tag) continue;
+    const start = index;
+    index = tag.end - 1;
+    if (tag.comment || tag.closing || tag.alone) continue;
+    if (tag.name === name) {
+      const { inner, end } = elementEnd(source, tag);
+      if (inner < end) return { start, from: tag.end, to: inner, end };
+    } else if (OWNERS[name].includes(tag.name)) {
+      index = elementEnd(source, tag).end - 1;
+    }
+  }
+  return null;
+}
+
 const TAG_STYLES = {
+  __proto__: null,
   b: "bold",
   strong: "bold",
   i: "italic",
@@ -655,6 +687,7 @@ const flag = (attributes, name) => attributes[name] !== undefined;
 function htmlButton(attributes, text) {
   const query = attributes.query ?? "";
   const actions = {
+    __proto__: null,
     url: () => ({ url: attributes.url ?? "" }),
     callback_data: () => ({ callback_data: attributes.data ?? "" }),
     web_app: () => ({ web_app: { url: attributes.url ?? "" } }),
@@ -718,6 +751,7 @@ const MEDIA_TAGS = new Set(["img", "video", "audio", "tg-document"]);
 
 // What an opening tag closes when it is still open, as HTML has it.
 const CLOSED_BY = {
+  __proto__: null,
   li: { closes: ["li"], within: ["ul", "ol"] },
   tr: { closes: ["tr"], within: ["table"] },
   td: { closes: ["td", "th"], within: ["tr", "table"] },
@@ -1864,16 +1898,15 @@ function parseLines(lines, context) {
     const content = source.slice(tag.end, inner);
     if (["details", "tg-collage", "tg-slideshow"].includes(tag.name)) {
       const name = tag.name === "details" ? "summary" : "figcaption";
-      const found = new RegExp(
-        `<${name}\\s*>([\\s\\S]*?)</${name}\\s*>`,
-        "i",
-      ).exec(content);
-      const body = found ? content.replace(found[0], "\n") : content;
+      const found = ownChild(content, name);
+      const body = found
+        ? `${content.slice(0, found.start)}\n${content.slice(found.end)}`
+        : content;
       const inside = parseLines(body.split("\n"), context);
       if (tag.name === "details") {
         blocks.push({
           type: "details",
-          summary: found ? inlineText(found[1]) : "",
+          summary: found ? inlineText(content.slice(found.from, found.to)) : "",
           blocks: inside,
           ...(flag(tag.attributes, "open") ? { is_open: true } : {}),
         });
@@ -1881,7 +1914,12 @@ function parseLines(lines, context) {
         blocks.push({
           type: tag.name.slice(3),
           blocks: inside,
-          ...(found ? captionOf(parseTree(found[0]), context) : {}),
+          ...(found
+            ? captionOf(
+                parseTree(content.slice(found.start, found.end)),
+                context,
+              )
+            : {}),
         });
       }
     } else {
@@ -2041,6 +2079,7 @@ const TEXT_STYLES = new Set([
 
 /** Text types whose value the bot gives, by the field it is in. */
 const TEXT_VALUES = {
+  __proto__: null,
   url: "url",
   email_address: "email_address",
   phone_number: "phone_number",
@@ -2471,14 +2510,34 @@ export function richMessageText(message) {
   return lines.join("\n");
 }
 
-/** Every button of a rich message, in its rows and in its texts. */
+/** Every button of a rich message, in its rows and texts, top to bottom. */
 export function richMessageButtons(message) {
   const buttons = [];
-  const blocks = message?.blocks ?? [];
-  visitBlocks(blocks, (block) => buttons.push(...(block.buttons ?? [])));
-  visitTexts(blocks, (text) => {
-    if (text.type === "button") buttons.push(text.button);
-  });
+  const press = (button) => {
+    buttons.push(button);
+    read(button.text);
+  };
+  const read = (text) => {
+    if (Array.isArray(text)) text.forEach(read);
+    else if (text?.type === "button") press(text.button);
+    else if (isObject(text)) read(text.text);
+  };
+  const walk = (block) => {
+    // An expandable quote's text repeats its paragraph (addQuoteText).
+    if (block.type !== "expandable_blockquote") read(block.text);
+    read(block.summary);
+    // A table's caption is above it, and any other below what it is of.
+    if (!isCaption(block.caption)) read(block.caption);
+    for (const cell of (block.cells ?? []).flat()) read(cell.text);
+    (block.buttons ?? []).forEach(press);
+    blocksIn(block).forEach(walk);
+    read(block.credit);
+    if (isCaption(block.caption)) {
+      read(block.caption.text);
+      read(block.caption.credit);
+    }
+  };
+  (message?.blocks ?? []).forEach(walk);
   return buttons;
 }
 
@@ -2628,7 +2687,27 @@ function requireContent(blocks) {
  * returns a step that makes its block's fields, `source` makes a media block
  * of a URL or tg:// link in Markdown or HTML, `user` finds a user by id.
  */
-export function readRichMessage(value, { input, source, user, draft = false }) {
+export function readRichMessage(value, options) {
+  const make = withinDepth(() => readMessage(value, options));
+  return () => withinDepth(make);
+}
+
+/**
+ * Reads a message whose nesting may be too deep to walk: the limit of 16 is
+ * checked on the blocks made of it, which thousands of levels never become.
+ */
+function withinDepth(read) {
+  try {
+    return read();
+  } catch (error) {
+    if (error instanceof RangeError && /call stack/.test(error.message)) {
+      return fail("RICH_MESSAGE_DEPTH_INVALID");
+    }
+    throw error;
+  }
+}
+
+function readMessage(value, { input, source, user, draft = false }) {
   if (!isObject(value)) fail("Object expected as rich message");
   const isRtl = booleanField(value, "is_rtl");
   const skipDetection = booleanField(value, "skip_entity_detection");

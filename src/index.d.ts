@@ -127,7 +127,10 @@ export interface MessageDraft {
   text?: string;
   entities?: MessageEntity[];
   /** A rich draft, in the Bot API's RichMessage shape. */
-  rich_message?: { blocks: { type: string; [field: string]: unknown }[] };
+  rich_message?: {
+    blocks: { type: string; [field: string]: unknown }[];
+    is_rtl?: true;
+  };
   /** Whether the user has a Stop button. */
   can_stop: boolean;
   keep_on_stop: boolean;
