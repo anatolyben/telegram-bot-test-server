@@ -3,6 +3,7 @@
  * LinkManager.cpp).
  */
 import net from "node:net";
+import { domainToUnicode } from "node:url";
 
 /**
  * Why TDLib's parse_url cannot read a file's HTTP URL, or null when it can
@@ -224,15 +225,19 @@ export function linkHostTld(host) {
 /**
  * Whether Telegram's server takes a link checkLink let through and rewrote. It
  * drops others from a text and refuses them on a button. Its rule is not
- * public: this one gives its answer for each of some 400 links it was sent,
+ * public: this one gives its answer for each of some 580 links it was sent,
  * and is close to how TDLib finds links in a text. The host is a domain or an
  * IPv4 address, without user info. The rest has no space, quote or angle
- * bracket, but for one at its very end. UNVERIFIED: tg:, ton: and tonsite:
- * links, some of which Telegram drops too, are all taken here.
+ * bracket, but for one at its very end. A tonsite: link's host is one of
+ * these too; a tg: or ton: link's has up to 253 characters.
  */
 export function takesLink(url) {
-  if (/^(?:tg|ton|tonsite):/i.test(url)) return true;
-  const { userinfo, host, query } = urlParts(url);
+  const [scheme] = /^(?:tg|ton|tonsite)(?=:\/\/)/i.exec(url) ?? [];
+  const { userinfo, host, query } = urlParts(
+    scheme ? url.slice(scheme.length + 3) : url,
+  );
+  if (!takesRest(query)) return false;
+  if (scheme && !/^tonsite$/i.test(scheme)) return host.length <= 253;
   const tld = linkHostTld(host);
   // The part before the top-level domain, which has up to 64 characters.
   const name = tld ? host.slice(0, -tld.length - 1) : "";
@@ -244,16 +249,56 @@ export function takesLink(url) {
   ) {
     return false;
   }
-  // Characters TDLib's own search for links takes and the server does not.
-  const isLinkSymbol = (char) =>
-    isUrlUnicodeSymbol(char) && !"\u0085\u180e".includes(char);
   return (
     host !== "teiegram.org" &&
     [...host].every((char) =>
       char < "\u00c0" ? /[.a-z0-9_-]/.test(char) : isLinkSymbol(char),
-    ) &&
-    [...query.replace(/["<>«»]$/, "")].every(
-      (char) => !'"<>«»'.includes(char) && isLinkSymbol(char),
     )
   );
+}
+
+/** A character of a link; TDLib's search for links takes two more. */
+const isLinkSymbol = (char) =>
+  isUrlUnicodeSymbol(char) && !"\u0085\u180e".includes(char);
+
+/** Whether Telegram takes what follows a link's host. */
+const takesRest = (query) =>
+  [...query.replace(/["<>«»]$/, "")].every(
+    (char) => !'"<>«»'.includes(char) && isLinkSymbol(char),
+  );
+
+/**
+ * The URL Telegram's server shows for a link's preview, or null when it makes
+ * none, as it answered for each of some 100 links: an HTTP link it takes
+ * (takesLink), to a domain that is not .local, .onion or .i2p, on port 80 or
+ * 443. It drops the port, user info, fragment, and slashes and question marks
+ * that end the path and the query, decodes an xn-- domain, and
+ * percent-encodes the rest. Not modeled: for a page it knows it shows the
+ * page's own URL, which may be another.
+ */
+export function previewUrl(link) {
+  if (unparsableUrl(link)) return null;
+  const { protocol, host, port, query } = urlParts(link);
+  const [, path, search] = /^\/*([^?#]*?)\/*(?:\?([^#]*?)\?*)?(?:#.*)?$/s.exec(
+    query,
+  );
+  if (
+    ![0, 80, 443].includes(port) ||
+    !takesLink(`${protocol}://${host}${query}`) ||
+    linkHostTld(host) === "" ||
+    /\.(?:local|onion|i2p)$/.test(host)
+  ) {
+    return null;
+  }
+  const domain = host
+    .toLowerCase()
+    .replace(/(?<=^|\.)xn--[^.]*/g, (label) => domainToUnicode(label) || label);
+  const rest = `/${path}${search ? `?${search}` : ""}`.replace(
+    /["<>\\^`{|}\x7f]|[^\0-\x7f]/gu,
+    (char) =>
+      [...Buffer.from(char)]
+        .map((byte) => `%${byte.toString(16).toUpperCase().padStart(2, "0")}`)
+        .join(""),
+  );
+  return `${protocol}://${domain}${rest}`;
 }
