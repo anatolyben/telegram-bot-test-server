@@ -832,7 +832,9 @@ Each is scaled from the next larger one, with halves rounded down, so 1281x720 c
 and is 800x800 when the header cannot be read. Each size has its own `file_id`, and sending any of
 them sends the whole photo. This server does not scale images: a smaller size downloads as the whole
 one, and its `file_size` is only its share of the bytes. A chat's new photo and a user's profile
-photos have one size here.
+photos have one size here. A photo, live photo, video or animation keeps `has_spoiler` as
+`has_media_spoiler`, and `show_caption_above_media` while it has a caption; an edit that does not
+repeat `show_caption_above_media` puts the caption below again.
 
 A location with `live_period` is a
 live location with its `heading` and `proximity_alert_radius`, refused out of Telegram's ranges, and

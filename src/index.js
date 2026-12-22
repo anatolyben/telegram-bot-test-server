@@ -560,6 +560,9 @@ const QUOTE_ENTITIES = Object.freeze([
 const QUOTE_LENGTH_MAX = 1024;
 
 /** The content field a message carries, or null for a service message. */
+// The media a caption can stand above, and a spoiler can cover.
+const SPOILER_KINDS = new Set(["photo", "live_photo", "video", "animation"]);
+
 function contentType(message) {
   return CONTENT_FIELDS.find((field) => message[field] !== undefined) ?? null;
 }
@@ -6280,6 +6283,7 @@ export async function startTestServer({
           return {
             text: formatted.caption,
             entities: formatted.caption_entities,
+            above: isTrue(p.show_caption_above_media),
           };
         }),
       );
@@ -6385,10 +6389,17 @@ export async function startTestServer({
       if (replaced) {
         delete content.caption;
         delete content.caption_entities;
+        delete content.show_caption_above_media;
       }
-      const copy = await sendFrom(p, caller, () =>
-        replaced ? { ...content, ...caption() } : content,
-      );
+      const copy = await sendFrom(p, caller, () => {
+        if (!replaced) return content;
+        const fields = caption();
+        return {
+          ...content,
+          ...fields,
+          ...captionAbove(contentType(content), p, fields),
+        };
+      });
       // A MessageId names no chat, so it is the copying bot's own here.
       return {
         message_id: ownMessageId(
@@ -6984,9 +6995,11 @@ export async function startTestServer({
           }
           const mediaGroupId =
             items.length > 1 ? String(nextMediaGroupId++) : undefined;
-          return media.map(({ photo, file, caption }) => ({
+          return media.map(({ photo, file, caption }, index) => ({
             ...mediaFields(photo ? "live_photo" : file.kind, file, photo),
             ...caption,
+            ...captionAbove(types[index], items[index], caption),
+            ...mediaSpoiler(types[index], items[index]),
             ...(mediaGroupId ? { media_group_id: mediaGroupId } : {}),
           }));
         },
@@ -8441,6 +8454,25 @@ export async function startTestServer({
     };
   }
 
+  /**
+   * show_caption_above_media, which only a photo, live photo, video or
+   * animation with a caption keeps (Client.cpp add_caption).
+   */
+  function captionAbove(type, input, { caption }) {
+    return caption &&
+      SPOILER_KINDS.has(type) &&
+      isTrue(input.show_caption_above_media)
+      ? { show_caption_above_media: true }
+      : {};
+  }
+
+  /** has_media_spoiler, for the same kinds (Client.cpp add_media_spoiler). */
+  function mediaSpoiler(type, input) {
+    return SPOILER_KINDS.has(type) && isTrue(input.has_spoiler)
+      ? { has_media_spoiler: true }
+      : {};
+  }
+
   function formatOrFail(text, parseMode, entities) {
     // The Bot API server refuses more than 32 KB of text before parsing it.
     if (Buffer.byteLength(text) > 1 << 15) {
@@ -8859,7 +8891,12 @@ export async function startTestServer({
       if (type === "video_note" && meta.length > 640) {
         throw new TelegramError(400, "Bad Request: wrong video note length");
       }
-      return { ...mediaFields(file.kind, file), ...fields };
+      return {
+        ...mediaFields(file.kind, file),
+        ...fields,
+        ...captionAbove(file.kind, p, fields),
+        ...mediaSpoiler(file.kind, p),
+      };
     });
   }
 
@@ -9556,7 +9593,12 @@ export async function startTestServer({
       const formatted = caption();
       delete message.caption;
       delete message.caption_entities;
-      Object.assign(message, formatted);
+      delete message.show_caption_above_media;
+      Object.assign(
+        message,
+        formatted,
+        captionAbove(contentType(message), p, formatted),
+      );
     };
   }
 
@@ -9572,7 +9614,12 @@ export async function startTestServer({
    */
   function ephemeralTextEdit(read) {
     return (message) => {
-      const { text = "", entities, link_preview_options } = read();
+      const {
+        text = "",
+        entities,
+        link_preview_options,
+        above = false,
+      } = read();
       const type = contentType(message);
       if (type === "text" || type === "rich_message") {
         if (!text) return;
@@ -9592,10 +9639,16 @@ export async function startTestServer({
       }
       delete message.caption;
       delete message.caption_entities;
+      delete message.show_caption_above_media;
       if (text) {
         Object.assign(message, {
           caption: text,
           ...(entities ? { caption_entities: entities } : {}),
+          ...captionAbove(
+            type,
+            { show_caption_above_media: above },
+            { caption: text },
+          ),
         });
       }
     };
@@ -9723,10 +9776,15 @@ export async function startTestServer({
       for (const kind of MEDIA_KINDS) delete message[kind];
       delete message.caption;
       delete message.caption_entities;
+      delete message.show_caption_above_media;
+      delete message.has_media_spoiler;
+      const kind = type === "live_photo" ? type : file.kind;
       Object.assign(
         message,
-        mediaFields(type === "live_photo" ? type : file.kind, file, photo),
+        mediaFields(kind, file, photo),
         formatted,
+        captionAbove(kind, input, formatted),
+        mediaSpoiler(kind, input),
       );
     };
   }

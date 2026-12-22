@@ -2323,6 +2323,48 @@ describe("answers recorded in a private chat", () => {
     expect(download.status).toBe(200);
   });
 
+  it("keeps a photo's spoiler and the place of its caption", async () => {
+    const { ann, call, upload } = await privateSetup();
+    const flags = { show_caption_above_media: true, has_spoiler: true };
+    const { result } = await upload(
+      "sendPhoto",
+      { caption: "one", ...flags },
+      { photo: png(200, 100) },
+    );
+    const { message_id } = result;
+    const shown = {
+      show_caption_above_media: true,
+      has_media_spoiler: true,
+    };
+    expect(result).toMatchObject(shown);
+    const from = { from_chat_id: ann, message_id };
+    expect((await call("forwardMessage", from)).result).toMatchObject(shown);
+
+    // An edited caption goes below again unless the edit says otherwise.
+    const edited = (
+      await call("editMessageCaption", { message_id, caption: "two" })
+    ).result;
+    expect(edited).not.toHaveProperty("show_caption_above_media");
+    expect(edited.has_media_spoiler).toBe(true);
+    const replaced = await call("editMessageMedia", {
+      message_id,
+      media: { type: "photo", media: result.photo[0].file_id },
+    });
+    expect(replaced.result).not.toHaveProperty("has_media_spoiler");
+
+    // Without a caption there is nothing to place, and a document has neither.
+    const bare = await upload("sendPhoto", flags, { photo: png(200, 100) });
+    expect(bare.result).not.toHaveProperty("show_caption_above_media");
+    const document = await upload(
+      "sendDocument",
+      { caption: "one", ...flags },
+      { document: [Buffer.from("x"), "a.txt"] },
+    );
+    for (const field of Object.keys(shown)) {
+      expect(document.result).not.toHaveProperty(field);
+    }
+  });
+
   it("answers the methods for groups and channels", async () => {
     const { ann, call, upload } = await privateSetup();
     const user = { user_id: ann };
