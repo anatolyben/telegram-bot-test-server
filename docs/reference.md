@@ -194,6 +194,12 @@ the first bot is the default.
 - `deleteDirectMessage(userId, messageId, { botId })`: the user deletes any message of their
   private chat with the bot, for both sides, but a dice less than a day old. The bot gets no
   update. Returns `{ message_id, deleted }`.
+- `getDraft(userId, { botId })`: the draft the bot shows in the private chat (`sendMessageDraft`,
+  `sendRichMessageDraft`), or `null` once it is gone: `{ draft_id, text?, entities?, rich_message?,
+  can_stop, keep_on_stop, stopped }`.
+- `stopDraft(userId, { botId })`: the user presses the draft's Stop button, and the bot gets
+  `stopped_message_generation`. Returns `{ draft_id }`; fails when no draft with `can_stop` is
+  shown ([Drafts](telegram-behavior.md#drafts)).
 - `getDirectMessages(userId, { botId })`: an array of the messages in the private chat between the
   user and the bot, newest first.
 
@@ -349,9 +355,9 @@ same):
   exists, deleted, message, author }`, where `author` is the author's user id, and finds ephemeral
   messages by author and text too. To tell apart the same ephemeral text sent to two members, read
   each one with `getEphemeralMessage`. It can instead, with or without an author, match `contains`
-  (a part of the text or caption), `matches` (a `RegExp`, or `{ source, flags }` over HTTP; the `g`
-  and `y` flags are dropped), `buttonText` and `buttonData` (an inline button's exact text and
-  `callback_data`, the same button when both are given). Every field given must hold. With these, it
+  (a part of the text, caption or rich message), `matches` (a `RegExp`, or `{ source, flags }` over
+  HTTP; the `g` and `y` flags are dropped), `buttonText` and `buttonData` (an inline button's exact
+  text and `callback_data`, the same button when both are given). Every field given must hold. With these, it
   resolves with the oldest match, ephemeral messages included, and `since` (a
   [message log](../README.md#message-log-and-delivered-updates) cursor) skips messages stored up to
   it. With a user id as `chatId`, it reads the user's private chat with the bot `botId` names (by
@@ -492,6 +498,9 @@ the query of a `GET`. The first bot is the default.
   sent privately.
 - `POST users/:id/dm/:messageId/delete`: the user `{ bot_id? }` deletes a message of the private
   chat, as `deleteDirectMessage` does.
+- `GET users/:id/draft?bot_id=`: the draft the bot shows, or `null`, as `getDraft` returns it.
+- `POST users/:id/draft/stop`: the user `{ bot_id? }` presses its Stop button, as `stopDraft`
+  does.
 - `GET users/:id/dm?bot_id=`: an array of the private chat's messages, newest first.
 - `GET users/:id/dm?since=&include_deleted=&epoch=&bot_id=`: with any of the first three, the
   user's private chat with `bot_id` as a message log, like `GET chats/:id/messages?since=`, each
@@ -620,7 +629,8 @@ These read or change the server's state:
 - **Join requests and invite links:** `approveChatJoinRequest`, `declineChatJoinRequest`,
   `answerChatJoinRequestQuery`, `createChatInviteLink`, `exportChatInviteLink`,
   `editChatInviteLink`, `revokeChatInviteLink`.
-- **Sending:** `sendMessage`, `sendPhoto`, `sendDocument`, `sendVideo`, `sendAnimation`,
+- **Sending:** `sendMessage`, `sendRichMessage`, `sendMessageDraft`, `sendRichMessageDraft`,
+  `sendPhoto`, `sendDocument`, `sendVideo`, `sendAnimation`,
   `sendSticker`, `sendVoice`, `sendAudio`, `sendVideoNote`, `sendMediaGroup`, `sendLocation`,
   `sendVenue`, `sendContact`, `sendDice`, `sendPoll`, `stopPoll`, `sendChatAction`,
   `forwardMessage`, `copyMessage`, `getFile`.
@@ -634,15 +644,16 @@ These read or change the server's state:
   `unpinAllForumTopicMessages`, `editGeneralForumTopic`, `closeGeneralForumTopic`,
   `reopenGeneralForumTopic`, `hideGeneralForumTopic`, `unhideGeneralForumTopic`,
   `unpinAllGeneralForumTopicMessages`.
-- **Business:** `getBusinessConnection`, and `sendMessage`, `editMessageText` and
+- **Business:** `getBusinessConnection`, and `sendMessage`, `sendRichMessage`, `editMessageText` and
   `editMessageReplyMarkup` with `business_connection_id`.
 
 These are not modeled: `setMyDescription`, `setMyShortDescription`, `setChatMenuButton`,
 `setMyDefaultAdministratorRights`.
 
 They, any other method not listed, `editMessageCaption` and `editMessageMedia` with
-`business_connection_id`, `editForumTopic` with a custom emoji icon, and the forum topic calls no
-source gives Telegram's answer to ([Forum topics][behavior-topics]) get Telegram's answer to a
+`business_connection_id`, `editForumTopic` with a custom emoji icon, and the forum topic and rich
+message calls no source gives Telegram's answer to ([Forum topics][behavior-topics],
+[Rich messages](telegram-behavior.md#rich-messages)) get Telegram's answer to a
 method it does not know: 404 `Not Found: method not found`, so a test cannot pass against behavior
 the server does not have.
 `getCalls()` (`GET /_fake/calls`) lists the unsupported methods called (the business edits as, for

@@ -27,6 +27,8 @@ Develop and test your bot offline: no Telegram account, no phone number, no real
 - **Members**: joins, leaves, join requests, invite links, and people posting text, media,
   contacts, locations and polls.
 - **Buttons**: inline keyboards, button presses, URL buttons and `/start` links.
+- **Rich messages**: Markdown and HTML with headings, tables, lists and formulas, checked against
+  Telegram's limits, and the drafts a bot streams while it writes an answer.
 - **Delivery**: webhooks and `getUpdates` polling, several bots in one group, and what each bot was
   sent.
 - **Time**: a clock your test controls, which your app can follow too.

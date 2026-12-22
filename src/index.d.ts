@@ -103,6 +103,21 @@ export type MessageEntity = {
 /** A Bot API Poll: id, question, options with voter_count, total_voter_count, ... */
 export type Poll = { id: string; [field: string]: unknown };
 
+/** What a bot is still writing to a user (sendMessageDraft, sendRichMessageDraft). */
+export interface MessageDraft {
+  draft_id: number;
+  /** A text draft's text; "" shows "Thinking…". */
+  text?: string;
+  entities?: MessageEntity[];
+  /** A rich draft, in the Bot API's RichMessage shape. */
+  rich_message?: { blocks: { type: string; [field: string]: unknown }[] };
+  /** Whether the user has a Stop button. */
+  can_stop: boolean;
+  keep_on_stop: boolean;
+  /** The user stopped it, and the bot asked to keep it on the screen. */
+  stopped: boolean;
+}
+
 /** A chat member in the Bot API's ChatMember shape. */
 export type ChatMember = {
   status:
@@ -426,9 +441,9 @@ export type FakeWaitCondition =
       deleted?: boolean;
       /** Only messages stored after this cursor (MessageLog.cursor). */
       since?: number;
-      /** The text or caption includes this. */
+      /** The text, caption or rich message (its pieces joined by line breaks) includes this. */
       contains?: string;
-      /** The text or caption matches this; the g and y flags are dropped. */
+      /** The text, caption or rich message matches this; the g and y flags are dropped. */
       matches?: PatternSource;
       /** An inline button with exactly this text. */
       buttonText?: string;
@@ -1280,6 +1295,23 @@ export interface TelegramBotTestServer {
     chatId: number,
     ephemeralMessageId: number,
   ): Promise<{ exists: boolean; deleted: boolean; message?: Message }>;
+  /**
+   * The draft the bot shows in the user's private chat, or null: it goes
+   * after 30 seconds, or when the bot sends a message.
+   */
+  getDraft(
+    userId: number,
+    options?: DirectChatOptions,
+  ): Promise<MessageDraft | null>;
+  /**
+   * The user presses the draft's Stop button: the bot gets a
+   * stopped_message_generation update. Refused when no draft with can_stop
+   * is shown.
+   */
+  stopDraft(
+    userId: number,
+    options?: DirectChatOptions,
+  ): Promise<{ draft_id: number }>;
   /** The user's private chat with the bot, newest first. */
   getDirectMessages(
     userId: number,
