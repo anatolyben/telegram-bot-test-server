@@ -6,9 +6,21 @@
  * in docs/telegram-behavior.md.
  */
 
-import { checkLink, linkUserId } from "./links.js";
+import {
+  checkLink,
+  isUrlUnicodeSymbol,
+  linkHostTld,
+  linkUserId,
+  takesLink,
+} from "./links.js";
 
-export class FormattingError extends Error {}
+export class FormattingError extends Error {
+  /** `reason`: TDLib's own words, when the Bot API server changed them. */
+  constructor(message, reason) {
+    super(message);
+    this.reason = reason;
+  }
+}
 
 const utf8Length = (text) => Buffer.byteLength(text, "utf8");
 // TDLib's to_lower changes ASCII letters only.
@@ -144,6 +156,7 @@ function normalizeEntities(entities) {
   );
   return sortEntities([...base, ...styles]);
 }
+/** Refuses ranges TDLib does (check_entities, clean_input_string_with_entities). */
 function validateRanges(text, entities) {
   const insideSurrogate = (offset) =>
     offset > 0 &&
@@ -152,30 +165,47 @@ function validateRanges(text, entities) {
     text.charCodeAt(offset - 1) <= 0xdbff &&
     text.charCodeAt(offset) >= 0xdc00 &&
     text.charCodeAt(offset) <= 0xdfff;
-  for (const entity of entities) {
-    if (
-      !Number.isInteger(entity.offset) ||
-      entity.offset < 0 ||
-      entity.offset > 1000000
-    )
-      fail(`Receive an entity with incorrect offset ${entity.offset}`);
-    if (
-      !Number.isInteger(entity.length) ||
-      entity.length < 0 ||
-      entity.length > 1000000
-    )
-      fail(`Receive an entity with incorrect length ${entity.length}`);
-    if (entity.length === 0) continue;
-    if (entity.offset > text.length)
-      fail(
-        `Entity begins after the end of the text at UTF-16 offset ${entity.offset}`,
-      );
-    if (endOf(entity) > text.length)
-      fail(
-        `Entity beginning at UTF-16 offset ${entity.offset} ends after the end of the text at UTF-16 offset ${endOf(entity)}`,
-      );
-    if (insideSurrogate(entity.offset) || insideSurrogate(endOf(entity)))
-      fail("Entity boundary is in the middle of a UTF-16 symbol");
+  const refuse = (reason) => {
+    throw new FormattingError(
+      `Bad Request: ${reason[0].toLowerCase()}${reason.slice(1)}`,
+      reason,
+    );
+  };
+  for (const { offset, length } of entities) {
+    if (offset < 0 || offset > 1000000)
+      refuse(`Receive an entity with incorrect offset ${offset}`);
+    if (length < 0 || length > 1000000)
+      refuse(`Receive an entity with incorrect length ${length}`);
+  }
+  // TDLib splits and merges the entities, then reads the text once: one that
+  // cuts a symbol fails there, and one that leaves the text at its end.
+  const sorted = normalizeEntities(entities);
+  const cuts = sorted
+    .flatMap((entity) => [
+      { at: endOf(entity), ends: entity.offset },
+      { at: entity.offset },
+    ])
+    .filter(({ at }) => insideSurrogate(at))
+    .sort((left, right) => left.at - right.at);
+  if (cuts.length > 0) {
+    const { at } = cuts[0];
+    // An end is looked at before a start.
+    const { ends } = cuts.find((cut) => cut.at === at && "ends" in cut) ?? {};
+    refuse(
+      `Entity ${ends === undefined ? "begins" : `beginning at UTF-16 offset ${ends} ends`} in a middle of a UTF-16 symbol at byte offset ${utf8Length(text.slice(0, at + 1))}`,
+    );
+  }
+  const after = sorted.find(({ offset }) => offset > text.length);
+  if (after) {
+    refuse(
+      `Entity begins after the end of the text at UTF-16 offset ${after.offset}`,
+    );
+  }
+  const open = sorted.findLast((entity) => endOf(entity) > text.length);
+  if (open) {
+    refuse(
+      `Entity beginning at UTF-16 offset ${open.offset} ends after the end of the text at UTF-16 offset ${endOf(open)}`,
+    );
   }
 }
 
@@ -193,6 +223,31 @@ function linkEntities(url, offset, length) {
   return checked.error
     ? []
     : [{ type: "text_link", offset, length, url: checked.url }];
+}
+
+/**
+ * The entities an explicit text_link makes, as linkEntities, but a URL TDLib
+ * does not take fails, before any entity's range is checked
+ * (get_message_entities).
+ */
+function givenLink({ url, offset, length }) {
+  const link = cleanInput(url);
+  const { error } = checkLink(link);
+  if (error && linkUserId(link) === null) {
+    throw new FormattingError(
+      `Bad Request: entity URL '${link}' is invalid: ${error}`,
+    );
+  }
+  return linkEntities(link, offset, length);
+}
+
+/** An explicit text_mention; TDLib refuses an id no user can have. */
+function givenMention(entity) {
+  const { id } = entity.user;
+  if (!(id > 0 && id < 2 ** 40)) {
+    throw new FormattingError("Bad Request: user not found", "User not found");
+  }
+  return entity;
 }
 
 /**
@@ -826,34 +881,56 @@ function givenEntity(entity, keep) {
       return value === undefined ? undefined : String(value);
     refuse(`Field "${name}" must be of type String`);
   };
+  // JsonObject::get_required_int_field, or a long one of 64 bits.
+  const integer = (name, object = entity, bits = 32) => {
+    const value = object[name];
+    if (value === undefined) refuse(`Can't find field "${name}"`);
+    if (!["string", "number"].includes(typeof value))
+      refuse(`Field "${name}" must be a Number`);
+    const number = exactInteger(String(value), bits);
+    if (number == null) refuse(`Field "${name}" must be a valid Number`);
+    return Number(number);
+  };
   if (entity === null || typeof entity !== "object" || Array.isArray(entity))
     refuse("expected an Object");
+  const offset = integer("offset");
+  const length = integer("length");
   const type = string("type");
   if (type === undefined) refuse(`Can't find field "type"`);
   if (type === "") refuse("Type is not specified");
   if (FOUND_TYPES.has(type)) {
-    return keep?.has(type)
-      ? { type, offset: entity.offset, length: entity.length }
-      : null;
+    return keep?.has(type) ? { type, offset, length } : null;
   }
   if (!GIVEN_TYPES.has(type)) refuse("Unsupported type specified");
-  if (type !== "date_time") return { ...entity };
-  const time = entity.unix_time;
-  if (time === undefined) refuse(`Can't find field "unix_time"`);
-  if (!["string", "number"].includes(typeof time))
-    refuse(`Field "unix_time" must be a Number`);
-  const unix = exactInteger(String(time), 32);
-  if (unix == null) refuse(`Field "unix_time" must be a valid Number`);
+  if (type === "text_link") {
+    const url = string("url");
+    if (url === undefined) refuse(`Can't find field "url"`);
+    return { ...entity, offset, length, url };
+  }
+  if (type === "text_mention") {
+    const { user } = entity;
+    if (user === undefined) refuse(`Can't find field "user"`);
+    if (user === null || typeof user !== "object" || Array.isArray(user))
+      refuse(`Field "user" must be of type Object`);
+    return {
+      ...entity,
+      offset,
+      length,
+      user: { ...user, id: integer("id", user, 64) },
+    };
+  }
+  if (type !== "date_time") return { ...entity, offset, length };
+  const unix = integer("unix_time");
   const format = givenDateTimeFormat(string("date_time_format") ?? "");
   if (format == null) refuse("Invalid date-time format specified");
-  if (unix <= 0n) {
+  if (unix <= 0) {
     throw new FormattingError("Bad Request: invalid date specified");
   }
   return {
     type,
-    offset: entity.offset,
-    length: entity.length,
-    unix_time: Number(unix),
+    offset,
+    length,
+    unix_time: unix,
     date_time_format: format,
   };
 }
@@ -873,7 +950,7 @@ export function givenEntities(entities, keep) {
  * the links, mentions, commands, hashtags and cashtags Telegram finds by
  * itself are added outside code, pre and explicit links. `ltrim` is how many
  * characters were cut from the start. `user` gives the User a text_mention
- * shows for a user id. `keep` names the found types kept from `entities`
+ * shows for a user id, or null for one there is not. `keep` names the found types kept from `entities`
  * instead of ignored.
  */
 export function formatText(text, { parseMode, entities, user, keep } = {}) {
@@ -887,11 +964,25 @@ export function formatText(text, { parseMode, entities, user, keep } = {}) {
   } else {
     parsed = {
       text,
-      entities: Array.isArray(entities) ? givenEntities(entities, keep) : [],
+      entities: (Array.isArray(entities)
+        ? givenEntities(entities, keep)
+        : []
+      ).flatMap((entity) => {
+        if (entity.type === "text_link") return givenLink(entity);
+        return entity.type === "text_mention" ? givenMention(entity) : entity;
+      }),
     };
   }
   validateRanges(parsed.text, parsed.entities);
-  const trimmed = cleanAndTrim(parsed.text, normalizeEntities(parsed.entities));
+  // A link Telegram's server does not take, or to a user it does not know,
+  // leaves the text as if it had never been there: styles around it stay
+  // whole, and a mention in it is found.
+  const kept = parsed.entities.filter((entity) =>
+    entity.type === "text_mention"
+      ? !user || user(Number(entity.user.id))
+      : entity.type !== "text_link" || takesLink(entity.url),
+  );
+  const trimmed = cleanAndTrim(parsed.text, normalizeEntities(kept));
   // Automatically found entities can coexist with styles, but not continuous
   // entities such as code, pre or an explicit text link.
   const detected = findEntities(trimmed.text).filter((candidate) =>
@@ -1024,24 +1115,13 @@ function isHashtagLetter(char) {
   );
 }
 
-function isUrlUnicodeSymbol(char) {
-  const code = char.codePointAt(0);
-  if (code >= 0x2000 && code <= 0x206f) {
-    // Zero-width non-joiner and joiner, and dashes.
-    return (
-      code === 0x200c || code === 0x200d || (code >= 0x2010 && code <= 0x2015)
-    );
-  }
-  return !/^\p{Z}$/u.test(char);
-}
-
 const isUrlPathSymbol = (char) =>
   !'\n<>"«»'.includes(char) && isUrlUnicodeSymbol(char);
 const isUserDataSymbol = (char) =>
   !"\n/[]{}()'`<>\"@«»".includes(char) && isUrlUnicodeSymbol(char);
 const isDomainSymbol = (char) =>
   char.codePointAt(0) < 0xc0
-    ? /^[.A-Za-z0-9_~-]$/.test(char)
+    ? /^[.A-Za-z0-9_-]$/.test(char)
     : isUrlUnicodeSymbol(char);
 // Dots in a protocol are not allowed; other letters are taken so that the
 // protocol is then refused.
@@ -1171,7 +1251,10 @@ function matchCashtags(text) {
   return found;
 }
 
-/** tg://, ton:// and tonsite:// links (TDLib match_tg_urls). */
+/**
+ * tg:// and ton:// links (TDLib match_tg_urls). TDLib also starts one at the
+ * last three letters of tonsite://, which Telegram's server does not.
+ */
 function matchTgUrls(text) {
   const found = [];
   let index = 0;
@@ -1183,8 +1266,6 @@ function matchTgUrls(text) {
       const scheme = asciiLower(text.slice(Math.max(0, index - 7), index));
       if (scheme.endsWith("tg")) begin = index - 2;
       else if (scheme.endsWith("ton")) begin = index - 3;
-      // TDLib starts a tonsite:// link three characters back as well.
-      else if (scheme === "tonsite") begin = index - 3;
     }
     if (begin < 0) {
       index++;
@@ -1345,26 +1426,11 @@ function urlLength(url) {
     pathLength--;
   const length = url.length - (path.length - pathLength);
 
-  const parts = domain.split(".");
-  if (
-    parts.some(
-      (part) => part === "" || utf8Length(part) >= 64 || part.endsWith("-"),
-    ) ||
-    parts.length === 1
-  )
-    return 0;
-  const isOctet = (part) =>
-    /^(?:0|[1-9][0-9]{0,2})$/.test(part) && Number(part) <= 255;
-  if (parts.length === 4 && parts.every(isOctet)) return length;
-  if (/^[0-9.]*$/.test(domain)) return 0;
-  const tld = parts.at(-1);
-  if ([...tld].length <= 1) return 0;
-  if (tld.startsWith("xn--")) {
-    if (tld.length <= 5 || !/^[A-Za-z0-9]+$/.test(tld.slice(4))) return 0;
-  } else if (/[_-]/.test(tld) || (!hasProtocol && !isCommonTld(tld))) {
-    return 0;
-  }
-  return parts.at(-2).includes("_") ? 0 : length;
+  const tld = linkHostTld(domain);
+  if (tld === null || utf8Length(tld) >= 64) return 0;
+  return tld === "" || hasProtocol || tld.startsWith("xn--") || isCommonTld(tld)
+    ? length
+    : 0;
 }
 
 function isCommonTld(tld) {

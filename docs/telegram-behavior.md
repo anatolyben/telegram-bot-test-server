@@ -911,10 +911,14 @@ A button's URL is checked and rewritten as TDLib does it: `example.com` comes ba
 `http://example.com/`, and a host without a dot, `http://localhost:3000` included, fails with
 `inline keyboard button URL 'http://localhost:3000' is invalid: Wrong HTTP URL`. `web_app` and
 `login_url` take only HTTPS links. A `tg://user?id=` link to a user this server does not know fails
-with `BUTTON_USER_INVALID`, and a link to an IPv6 address, such as `http://[::1]:3000`, with
-`BUTTON_URL_INVALID`; an IPv4 address, `http://127.0.0.1:3000` included, is allowed. The URLs are
-checked once the chat, and a reply's or an edit's message, are found, and before the text's length;
-the user and the IPv6 address only after that, with the length of `callback_data`.
+with `BUTTON_USER_INVALID`, and a link [Telegram does not take](#links-telegram-does-not-take), such
+as `http://[::1]:3000`, with `BUTTON_URL_INVALID`; an IPv4 address, `http://127.0.0.1:3000`
+included, is allowed. The URLs are checked once the chat, and a reply's or an edit's message, are
+found, and before the text's length; the user and what Telegram takes only after that, with the
+length of `callback_data`.
+
+A reply keyboard's `web_app` button is checked the same way, with `keyboard button Web App URL`, and
+is for private chats only.
 
 Telegram also refuses a `login_url` whose domain is not the one linked to the bot in BotFather, with
 `BOT_DOMAIN_INVALID`. A bot has no such domain here, so any HTTPS link passes, and a bot whose
@@ -1028,7 +1032,29 @@ and italic `b`.
 A link in `parse_mode` text comes back as Telegram rewrites it: `https://example.com` as
 `https://example.com/` and `example.com` as `http://example.com/`. A URL Telegram does not take,
 such as one whose host has no dot, leaves the text without a link, where explicit `entities` fail. A
-link without a URL, `<a>example.com</a>` or `[example.com]`, links to its text.
+link without a URL, `<a>example.com</a>` or `[example.com]`, links to its text. Explicit `entities`
+outside the text fail too, in TDLib's words, such as `entity begins after the end of the text at
+UTF-16 offset 9`.
+
+#### Links Telegram does not take
+
+Telegram's server drops some links TDLib lets through, from `parse_mode` text, explicit `entities`,
+captions and rich messages alike, without an error. The text stays as if the link had never been
+there: a style around it is not split, and an `@username` in it becomes a mention. A button with
+such a link is refused. Telegram does not publish the rule; this one gives its answer for some 580
+links it was sent:
+
+- The host is an IPv4 address, or a domain whose last part has 2 to 64 characters and no `-` or `_`
+  (`xn--` aside). So `a.b`, `1.2.3`, `999.1.1.1` and IPv6 addresses are dropped, and `a.bc` is kept.
+- The other parts have up to 63 bytes, do not end with `-`, and hold letters, digits, `-` and most
+  non-ASCII characters. A `_` may only be before the last two parts.
+- There is no user info: `http://user@example.com/` is dropped.
+- The rest has no space other than an ASCII one, and none of `"`, `<`, `>`, `«`, `»`, curly quotes
+  and `…`, but one of the first five may end it.
+
+A `tonsite:` link follows the same rules, and a `tg:` or `ton:` link the last one; its host may have
+253 characters. A mention of a user this server does not know, as a `tg://user?id=` link or a
+`text_mention`, is dropped in the same way.
 
 The tests cover malformed markup, crossed Markdown delimiters, invalid entity ranges
 (including surrogate-pair boundaries), style splitting around code, and overlapping blockquote
@@ -1105,12 +1131,20 @@ see [ReplyParameters](https://core.telegram.org/bots/api#replyparameters).
 ### Link previews
 
 A bot's text message carries `link_preview_options` with the `url` its preview is for: the one the
-bot gave, or else the text's first link, also when that page has no preview. The URL comes back as
-Telegram rewrites it (`example.com/a` as `http://example.com/a`). A bare domain, such as
-`example.com`, and a `tg://` link get none. The other options are kept as Telegram keeps them:
-`is_disabled` only when the text has a link, and `prefer_small_media` or `prefer_large_media` only
-with a `url` the bot gave. No link previews are generated. Not modeled: the `url` a bot also sees on
-a person's message whose link Telegram's app gave a preview.
+bot gave, or else the text's first link that can have one, also when that page has no preview. The
+other options are kept as Telegram keeps them: `is_disabled` only when the text has a link, and
+`prefer_small_media` or `prefer_large_media` only with a `url` the bot gave.
+
+Only an HTTP link on port 80 or 443 can have a preview, to a domain that is not `.local`, `.onion`
+or `.i2p`: `http://127.0.0.1/` and `http://example.com:8080/` have none, nor does a bare domain in a
+text, such as `example.com`. A `url` the bot gives that can have none, or that has a space or user
+info, fails with `WEBPAGE_URL_INVALID`. The URL comes back as Telegram's server writes it, without
+the port, user info, fragment and closing slashes, and percent-encoded: `example.com/é/#top` as
+`http://example.com/%C3%A9`.
+
+No link previews are generated. Not modeled: for a page Telegram knows it shows the page's own URL,
+which may differ, and once it knows a page has no preview it takes the text's next link; and the
+`url` a bot also sees on a person's message whose link Telegram's app gave a preview.
 
 ### Uploaded documents
 

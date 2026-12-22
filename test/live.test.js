@@ -222,6 +222,74 @@ const SCENARIOS = {
       for (const text of texts) await call("sendMessage", { text, parse_mode });
     }
   },
+  "links Telegram drops": async (call) => {
+    const hosts = ["a.b", "1.2.3", "[::1]", "user@example.com", "a_b.com"];
+    const paths = ['a"b', 'a"', "a<b", "a b", "a«b", "(x]"];
+    const urls = [
+      ...[...hosts, "1.2.3.4", "a.bc", "a.12"].map((host) => `http://${host}/`),
+      ...paths.map((path) => `http://example.com/${path}`),
+      ...["tg://a", 'tg://a?x="b"', "tonsite://a.ton", "tonsite://a.b"],
+    ];
+    await call("sendMessage", {
+      text: "x ".repeat(urls.length),
+      entities: urls.map((url, at) => ({
+        type: "text_link",
+        offset: 2 * at,
+        length: 1,
+        url,
+      })),
+      // Which link has the preview is another matter.
+      link_preview_options: { is_disabled: true },
+    });
+    for (const url of ["EXAMPLE.com/a b", "http://localhost/", undefined]) {
+      await call("sendMessage", {
+        text: "x",
+        entities: [{ type: "text_link", offset: 0, length: 1, url }],
+      });
+    }
+    await call("sendMessage", {
+      text: '<b>a<a href="tg://user?id=1">b</a>c</b>',
+      parse_mode: "HTML",
+    });
+    const link = (text) => `<a href="http://a.b/">${text}</a>`;
+    await call("sendMessage", {
+      text: `<b>a${link("b")}c</b> ${link("x <i>y</i>")} ${link("example.com @telegram")}`,
+      parse_mode: "HTML",
+    });
+    for (const url of ["http://a.b/", "a.b", "http://1.2.3.4/"]) {
+      await call("sendRichMessage", {
+        rich_message: { markdown: `a **[b](${url}) c**` },
+      });
+    }
+  },
+  "wrong entities": async (call) => {
+    for (const entity of [
+      ...[{ offset: 9 }, { length: 9 }, { offset: 2 }, { offset: 1 }],
+      ...[{ offset: -1 }, { length: 1000001 }, { offset: undefined }],
+      ...[{ offset: 0.5 }, { type: "text_mention", user: { id: 0 } }],
+    ]) {
+      await call("sendMessage", {
+        text: "a😀c",
+        entities: [{ type: "bold", offset: 0, length: 1, ...entity }],
+      });
+    }
+  },
+  "reply keyboards": async (call) => {
+    for (const url of [
+      ...["https://example.com", "http://example.com", "https://localhost"],
+      ...["https://a.b/", "tg://user?id=1", undefined],
+    ]) {
+      const button = { text: "Go", web_app: { url } };
+      await call("sendMessage", {
+        text: "x",
+        reply_markup: { keyboard: [[button]], one_time_keyboard: true },
+      });
+    }
+    await call("sendMessage", {
+      text: "x",
+      reply_markup: { remove_keyboard: true },
+    });
+  },
   "entities found in plain text": async (call) => {
     await call("sendMessage", {
       text: "/start @telegram #tag $USD me@example.com example.com",
@@ -236,6 +304,12 @@ const SCENARIOS = {
       { text: url, link_preview_options: { prefer_small_media: true } },
       { text: url, link_preview_options: { show_above_text: true } },
       { text: "x", link_preview_options: { url: "example.com" } },
+      { text: "x", link_preview_options: { url: "https://example.com:80#f" } },
+      { text: "x", link_preview_options: { url: "http://127.0.0.1/" } },
+      { text: "x", link_preview_options: { url: "nope" } },
+      { text: " ", link_preview_options: { url: "nope" } },
+      { text: `http://127.0.0.1/ http://example.com:8080/ ${url}` },
+      { text: "http://a~b.com ~a.com tonsite://ab" },
     ]) {
       await call("sendMessage", params);
     }
@@ -281,6 +355,9 @@ const SCENARIOS = {
       "tg://user?id=1",
       "http://127.0.0.1:3000",
       "http://[::1]:3000",
+      "http://user@example.com/",
+      "http://a.b/",
+      "http://1.2.3/",
     ].map((url) => ({ url }));
     const apps = [
       "https://example.com",

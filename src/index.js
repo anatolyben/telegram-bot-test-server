@@ -37,6 +37,8 @@ import {
   checkHttpsLink,
   checkLink,
   linkUserId,
+  previewUrl,
+  takesLink,
   unparsableUrl,
   urlParts,
 } from "./links.js";
@@ -7484,6 +7486,61 @@ export async function startTestServer({
   }
 
   /**
+   * The URLs of a reply keyboard's web_app buttons, read as
+   * Client::get_keyboard_button reads them: a button that also asks for a
+   * contact, location or poll is one of those.
+   */
+  function keyboardAppUrls(markup) {
+    return (markup?.keyboard ?? [])
+      .flat()
+      .filter(
+        (button) =>
+          isObject(button) &&
+          button.web_app !== undefined &&
+          button.request_poll === undefined &&
+          !["request_phone_number", "request_contact", "request_location"].some(
+            (field) => isTrue(button[field]),
+          ),
+      )
+      .map((button) => {
+        try {
+          requiredString(button, "text");
+          if (!isObject(button.web_app)) {
+            throw new Error(`Field "web_app" must be of type Object`);
+          }
+          return requiredString(button.web_app, "url");
+        } catch (error) {
+          throw new TelegramError(
+            400,
+            `Bad Request: can't parse KeyboardButton: ${error.message}`,
+          );
+        }
+      });
+  }
+
+  /**
+   * Refuses a Web App URL of a reply keyboard TDLib does not take
+   * (KeyboardButton.cpp get_keyboard_button).
+   */
+  function requireKeyboardApps(urls, chat) {
+    const refuse = (reason) => new TelegramError(400, `Bad Request: ${reason}`);
+    for (const url of urls) {
+      if (chat.type !== "private") {
+        throw refuse("web App buttons can be used in private chats only");
+      }
+      if (linkUserId(url) !== null) {
+        throw refuse("link to a user can't be used in Web App URL buttons");
+      }
+      const { error } = checkHttpsLink(url);
+      if (error) {
+        throw refuse(
+          `keyboard button Web App URL '${url}' is invalid: ${error}`,
+        );
+      }
+    }
+  }
+
+  /**
    * The request_managed_bot buttons of a reply keyboard, read as
    * Client::get_keyboard_button_type reads them.
    */
@@ -7553,11 +7610,20 @@ export async function startTestServer({
     };
   }
 
+  /** Refuses a button's URL Telegram's server does not take (takesLink). */
+  function requireTakenUrl(url) {
+    const link = checkLink(String(url)).url;
+    if (link && !takesLink(link)) {
+      throw new TelegramError(400, "Bad Request: BUTTON_URL_INVALID");
+    }
+  }
+
   /**
    * callback_data is 1-64 bytes (https://core.telegram.org/bots/api#inlinekeyboardbutton),
-   * a tg://user?id= button names a user there is, and no button links to an
-   * IPv6 address. Telegram's servers, not the Bot API server, refuse others, so
-   * this comes after the chat and message checks, as the message is stored.
+   * a tg://user?id= button names a user there is, and a link is one Telegram
+   * takes (takesLink). Telegram's servers, not the Bot API server, refuse
+   * others, so this comes after the chat and message checks, as the message is
+   * stored.
    */
   function requireButtonData(markup) {
     for (const button of markup?.inline_keyboard.flat() ?? []) {
@@ -7569,11 +7635,7 @@ export async function startTestServer({
         }
       }
       if (["url", "web_app", "login_url"].includes(action)) {
-        const url = action === "url" ? button.url : button[action]?.url;
-        const link = checkLink(String(url)).url;
-        if (link && urlParts(link).ipv6) {
-          throw new TelegramError(400, "Bad Request: BUTTON_URL_INVALID");
-        }
+        requireTakenUrl(action === "url" ? button.url : button[action]?.url);
       }
       if (
         action === "callback_data" &&
@@ -7610,6 +7672,7 @@ export async function startTestServer({
     const inline = inlineMarkup(p.reply_markup);
     const keyboard = isReplyKeyboard(p.reply_markup);
     const requests = keyboard ? managedBotRequests(p.reply_markup) : [];
+    const apps = keyboard ? keyboardAppUrls(p.reply_markup) : [];
     const given = keyboard ? undefined : inline;
     const ephemeral = p.ephemeral_message_parameters;
     const chat = botChat(p.chat_id, caller, { send: true });
@@ -7636,6 +7699,7 @@ export async function startTestServer({
     const reply = replyFields(chat, p, caller, parameters);
     const thread = topicParam(p) || threadOfReply(chat, reply.reply_to_message);
     const markup = checkedMarkup(given);
+    requireKeyboardApps(apps, chat);
     // Content given as a function is read only now, after the chat and reply
     // checks, as TDLib reads a file or live location only when it sends.
     const body = typeof fields === "function" ? fields(chat) : fields;
@@ -7646,6 +7710,7 @@ export async function startTestServer({
         ? ephemeralReceiver(chat, caller, ephemeral, body)
         : null;
     requireButtonData(markup);
+    for (const url of apps) requireTakenUrl(url);
     requireOpenTopic(chat, caller.id, thread, (text) => {
       throw new TelegramError(400, `Bad Request: ${text}`);
     });
@@ -8096,11 +8161,19 @@ export async function startTestServer({
     const formatted = formatOrFail(text, p.parse_mode, p.entities);
     const options = linkPreviewOptions(p, formatted);
     return () => {
-      if (isEmptyText(formatted.text) && !previewUrl(p)) {
+      const empty = isEmptyText(formatted.text);
+      const given = givenPreviewUrl(p);
+      if (empty && !given) {
         throw new TelegramError(400, "Bad Request: text must be non-empty");
       }
       if ([...formatted.text].length > 4096)
         throw new TelegramError(400, tooLong);
+      if (given && !givenPreview(given)) {
+        throw new TelegramError(
+          400,
+          `Bad Request: ${empty ? "MESSAGE_EMPTY" : "WEBPAGE_URL_INVALID"}`,
+        );
+      }
       return {
         text: formatted.text,
         ...(formatted.entities.length > 0
@@ -8385,8 +8458,9 @@ export async function startTestServer({
 
   /**
    * Message.link_preview_options of a bot's text. A bot sees the URL of its
-   * preview, the one given or else the text's first link, also when that page
-   * has none (MessageContent.cpp get_message_content). A disabled preview
+   * preview, the one given or else the text's first link Telegram makes one
+   * for (links.js previewUrl), also when that page has none
+   * (MessageContent.cpp get_message_content). A disabled preview
    * drops the URL and is shown only for a text with a link; small or large
    * media need a URL given (InputMessageText.cpp).
    */
@@ -8396,13 +8470,21 @@ export async function startTestServer({
         is_disabled: isTrue(p.disable_web_page_preview),
       },
     );
-    const link = previewLink(formatted);
+    const links = previewLinks(formatted);
     const disabled = given.is_disabled === true;
-    const chosen = previewUrl(p);
-    const url = disabled ? "" : chosen || link;
+    const chosen = givenPreviewUrl(p);
+    const url = disabled
+      ? null
+      : chosen
+        ? givenPreview(chosen)
+        : links
+            // Without a protocol, a link needs a path.
+            .filter((link) => link.includes("/"))
+            .map(previewUrl)
+            .find(Boolean);
     const options = {
-      ...(disabled && link ? { is_disabled: true } : {}),
-      ...(url ? { url: checkLink(url).url ?? url } : {}),
+      ...(disabled && links.length > 0 ? { is_disabled: true } : {}),
+      ...(url ? { url } : {}),
       ...(chosen && given.prefer_small_media === true
         ? { prefer_small_media: true }
         : {}),
@@ -8415,31 +8497,32 @@ export async function startTestServer({
   }
 
   /** The URL a request gives its link preview, or "" without one. */
-  function previewUrl({ link_preview_options: given }) {
+  function givenPreviewUrl({ link_preview_options: given }) {
     return given?.is_disabled === true ? "" : String(given?.url ?? "");
   }
 
-  /** The link a text's preview shows, or "" (TDLib get_first_url). */
-  function previewLink({ text, entities }) {
-    for (const entity of entities) {
-      const url =
+  /** The preview URL for one a request gives, which may have no space or "@". */
+  function givenPreview(given) {
+    const url = cleanInput(given);
+    return /[\0-\x20]|^(?:[^/?#]*:\/\/)?[^/?#]*@/.test(url)
+      ? null
+      : previewUrl(url);
+  }
+
+  /** The links a text's preview may be for (TDLib get_first_url). */
+  function previewLinks({ text, entities }) {
+    return entities
+      .map((entity) =>
         entity.type === "url" && entity.length > 4
           ? text.slice(entity.offset, entity.offset + entity.length)
           : entity.type === "text_link"
-            ? String(entity.url ?? "")
-            : "";
-      const scheme = url.slice(0, 8).toLowerCase();
-      if (
-        url !== "" &&
-        !["ton:", "ftp:", "tonsite:"].includes(scheme) &&
-        !scheme.startsWith("tg:") &&
+            ? entity.url
+            : "",
+      )
+      .filter(
         // A bare domain gets no preview.
-        (entity.type !== "url" || /[/?#]/.test(url))
-      ) {
-        return url;
-      }
-    }
-    return "";
+        (url) => /[/?#]/.test(url) && !/^(?:tg|tonsite):/i.test(url),
+      );
   }
 
   /**
@@ -8573,7 +8656,11 @@ export async function startTestServer({
       if (error instanceof FormattingError) {
         throw new TelegramError(
           400,
-          error.message.replace(/^Bad Request: (can't parse entities: )?/, ""),
+          error.reason ??
+            error.message.replace(
+              /^Bad Request: (can't parse entities: )?/,
+              "",
+            ),
         );
       }
       throw error;
@@ -8872,14 +8959,10 @@ export async function startTestServer({
     }
   }
 
-  /**
-   * The User a text_mention shows. The Bot API server writes what it knows of
-   * the user (Client.cpp JsonUser): an unknown one has only its id, is_bot
-   * false and an empty first_name.
-   */
+  /** The User a text_mention shows, or null for one there is not. */
   function entityUser(id) {
     const user = users.get(id);
-    return user ? userObject(user) : { id, is_bot: false, first_name: "" };
+    return user ? userObject(user) : null;
   }
 
   /**
