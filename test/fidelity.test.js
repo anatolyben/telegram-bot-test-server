@@ -2278,6 +2278,51 @@ describe("answers recorded in a private chat", () => {
   const sizes = ({ photo }) =>
     photo.map(({ width, height }) => `${width}x${height}`).join(" ");
 
+  it("gives a photo in every size Telegram makes", async () => {
+    const { upload } = await privateSetup();
+    for (const [side, other, expected] of [
+      [1, 1, "1x1"],
+      [50, 90, "50x90"],
+      [91, 91, "90x90 91x91"],
+      [96, 90, "90x84 96x90"],
+      [320, 320, "90x90 320x320"],
+      [321, 200, "90x56 320x199 321x200"],
+      [333, 777, "39x90 137x320 333x777"],
+      [900, 675, "90x67 320x240 800x600 900x675"],
+      [801, 333, "90x37 320x133 800x333 801x333"],
+      [1000, 1001, "90x90 320x320 799x800 1000x1001"],
+      [100, 2000, "4x90 16x320 40x800 64x1280 100x2000"],
+      [1281, 720, "90x51 320x180 800x449 1280x719 1281x720"],
+      [2561, 1441, "90x51 320x180 800x450 1280x720 2560x1440"],
+      [3000, 2000, "90x60 320x213 800x533 1280x853 2560x1707"],
+    ]) {
+      const sent = await upload("sendPhoto", {}, { photo: png(side, other) });
+      expect(sizes(sent.result)).toBe(expected);
+    }
+  });
+
+  it("sends the whole photo again by the file_id of any size", async () => {
+    const { server, call, upload } = await privateSetup();
+    const { result } = await upload("sendPhoto", {}, { photo: png(200, 100) });
+    const [small, whole] = result.photo;
+    expect(small.file_unique_id).not.toBe(whole.file_unique_id);
+    expect(small.file_size).toBeLessThan(whole.file_size);
+    expect(
+      (await call("sendPhoto", { photo: small.file_id })).result.photo,
+    ).toEqual(result.photo);
+
+    const file = (await call("getFile", { file_id: small.file_id })).result;
+    expect(file).toMatchObject({
+      file_unique_id: small.file_unique_id,
+      file_size: small.file_size,
+      file_path: expect.stringMatching(/^photos\/.+\.jpg$/),
+    });
+    const download = await fetch(
+      `${server.origin}/file/bot${TOKEN}/${file.file_path}`,
+    );
+    expect(download.status).toBe(200);
+  });
+
   it("answers the methods for groups and channels", async () => {
     const { ann, call, upload } = await privateSetup();
     const user = { user_id: ann };
