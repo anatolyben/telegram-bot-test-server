@@ -458,6 +458,32 @@ describe("messages and buttons", () => {
   });
 
   // What Telegram answered, recorded by test/live.test.js's calls.
+  it("answers getMe with every field Telegram gives, in its order", async () => {
+    const { api } = await setup();
+    const { result } = await api("getMe");
+    expect(result.active_usernames).toEqual([result.username]);
+    expect(Object.keys(result)).toEqual([
+      "id",
+      "is_bot",
+      "first_name",
+      "username",
+      "active_usernames",
+      "can_join_groups",
+      "can_read_all_group_messages",
+      "supports_inline_queries",
+      "needs_inline_query_location",
+      "supports_guest_queries",
+      "can_connect_to_business",
+      "has_main_web_app",
+      "has_topics_enabled",
+      "has_topic_sidebar",
+      "allows_users_to_create_topics",
+      "can_manage_bots",
+      "supports_join_request_queries",
+    ]);
+  });
+
+  // What Telegram answered, recorded by test/live.test.js's calls.
   it("checks and rewrites a button's URL as Telegram does", async () => {
     const { server, api } = await setup();
     const ann = await server.createUser();

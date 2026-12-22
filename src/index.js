@@ -5786,16 +5786,20 @@ export async function startTestServer({
   const methods = {
     getMe: (_p, caller) => ({
       ...userObject(caller),
+      ...(caller.username ? { active_usernames: [caller.username] } : {}),
       can_join_groups: caller.canJoinGroups,
       can_read_all_group_messages: !caller.privacyMode,
       supports_inline_queries: false,
-      supports_join_request_queries: caller.joinRequestQueries,
+      needs_inline_query_location: false,
+      supports_guest_queries: false,
       // Every bot here can be connected to a business account.
       can_connect_to_business: true,
+      has_main_web_app: false,
       has_topics_enabled: caller.topicsEnabled,
       has_topic_sidebar: caller.topicSidebar,
       allows_users_to_create_topics: caller.usersCreateTopics,
       can_manage_bots: caller.managesBots,
+      supports_join_request_queries: caller.joinRequestQueries,
     }),
     setMySettings: (p, caller) => changeSettings(caller, p),
     setMyName: (p, caller) => setBotText(caller, "name", p),
