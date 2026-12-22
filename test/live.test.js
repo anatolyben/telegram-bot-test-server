@@ -5,6 +5,8 @@
 //                          updates or changes its settings
 //   TELEGRAM_LIVE_CHAT_ID  your user id, after you have sent that bot /start
 //   TELEGRAM_LIVE_ORIGIN   optional: another Bot API server to compare with
+import zlib from "node:zlib";
+
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { startTestServer } from "../src/index.js";
@@ -19,22 +21,41 @@ if (Boolean(TOKEN) !== Boolean(CHAT)) {
 
 // Telegram asks for no more than about one message a second in a chat.
 const GAP = 1100;
+const POSTS = /^(send|copy|forward|edit|pin)/;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const json = (params) => ({
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify(params),
+});
+function multipart(params, files) {
+  const form = new FormData();
+  for (const [name, value] of Object.entries(params)) {
+    form.append(
+      name,
+      typeof value === "object" ? JSON.stringify(value) : String(value),
+    );
+  }
+  for (const [name, [bytes, fileName, type]] of Object.entries(files)) {
+    form.append(name, new Blob([bytes], { type }), fileName);
+  }
+  return form;
+}
 
 /** One Bot API server, with the bot and the private chat the calls are about. */
 function side(origin, token, chat, gap = 0) {
   let next = 0;
-  async function api(method, params = {}) {
+  /** `files` are uploads by field name, each [bytes, file name, type]. */
+  async function api(method, params = {}, files) {
     for (let attempt = 0; ; attempt += 1) {
       await sleep(Math.max(0, next - Date.now()));
       const response = await fetch(`${origin}/bot${token}/${method}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(params),
+        ...(files ? { body: multipart(params, files) } : json(params)),
       });
       const answer = { status: response.status, ...(await response.json()) };
-      // A refused call sends nothing, so the next one need not wait.
-      if (answer.ok) next = Date.now() + gap;
+      // A refused call, or one that posts nothing, needs no wait after it.
+      if (answer.ok && POSTS.test(method)) next = Date.now() + gap;
       if (answer.status !== 429 || attempt === 2) return answer;
       await sleep(answer.parameters.retry_after * 1000);
     }
@@ -42,32 +63,51 @@ function side(origin, token, chat, gap = 0) {
   return { api, chat, bot: Number(token.split(":")[0]) };
 }
 
-const TIMES = new Set(["date", "edit_date"]);
-const MESSAGE_IDS = new Set(["message_id", "message_thread_id"]);
+const TIMES = new Set(["date", "edit_date", "forward_date"]);
+const IDS = new Map([
+  ["message_id", "message"],
+  ["message_thread_id", "message"],
+  ["file_unique_id", "file"],
+  ["media_group_id", "album"],
+  ["persistent_id", "option"],
+]);
 
 /**
  * An answer without what must differ: the bot and the chat become names, times
- * a word, and message ids their order of appearance, so a reply to the wrong
- * message still shows.
+ * a word, and ids their order of appearance, so a reply to the wrong message
+ * or another file still shows. Telegram moves a point by up to a few meters
+ * and encodes photos anew, so coordinates keep three decimals and only a file
+ * with a type of its own keeps its size.
  */
 function normalizer({ chat, bot }) {
-  const seen = [];
+  const seen = {};
   return function normalize(value, key) {
     if (TIMES.has(key)) return typeof value === "number" ? "<time>" : value;
-    if (MESSAGE_IDS.has(key)) {
-      if (!seen.includes(value)) seen.push(value);
-      return `<message ${seen.indexOf(value) + 1}>`;
+    if (IDS.has(key)) {
+      const kind = IDS.get(key);
+      const ids = (seen[kind] ??= []);
+      if (!ids.includes(value)) ids.push(value);
+      return `<${kind} ${ids.indexOf(value) + 1}>`;
     }
+    if (key === "file_id") return "<file_id>";
+    if (key === "file_path") return value.replace(/[^/]+(?=\.\w+$)/, "<name>");
+    if (key === "latitude" || key === "longitude") return value.toFixed(3);
     if (Array.isArray(value)) return value.map((item) => normalize(item));
     if (value === null || typeof value !== "object") return value;
     if (value.id === bot) return "<bot>";
-    if (value.id === chat) return "<chat>";
-    return Object.fromEntries(
+    if (value.id === chat) {
+      const pin = value.pinned_message;
+      return pin ? { id: "<chat>", pinned: normalize(pin) } : "<chat>";
+    }
+    const shown = Object.fromEntries(
       Object.entries(value).map(([name, item]) => [
         name,
         normalize(item, name),
       ]),
     );
+    if (shown.file_size && !shown.mime_type) shown.file_size = "<size>";
+    if (shown.options && shown.id) shown.id = "<poll>";
+    return shown;
   };
 }
 
@@ -75,19 +115,32 @@ function normalizer({ chat, bot }) {
 async function transcript(target, scenario) {
   const normalize = normalizer(target);
   const sent = [];
+  let pinned = false;
   const answers = [];
   try {
-    await scenario(async (method, params) => {
-      const answer = await target.api(method, {
-        chat_id: target.chat,
-        ...(method.startsWith("send") && { disable_notification: true }),
-        ...params,
-      });
-      const id = answer.result?.message_id;
-      if (id && !sent.includes(id)) sent.push(id);
+    await scenario(async (method, params, files) => {
+      const answer = await target.api(
+        method,
+        {
+          chat_id: target.chat,
+          ...(/^(send|copy|forward|pin)/.test(method) && {
+            disable_notification: true,
+          }),
+          ...params,
+        },
+        files,
+      );
+      for (const id of [answer.result].flat().map((each) => each?.message_id)) {
+        if (!id || sent.includes(id)) continue;
+        // Telegram's own message about a pin comes just before the next one.
+        if (pinned) sent.push(id - 1);
+        pinned = false;
+        sent.push(id);
+      }
+      if (method === "pinChatMessage") pinned = answer.ok;
       answers.push({ call: answers.length + 1, method, ...normalize(answer) });
       return answer.result;
-    });
+    }, target.chat);
   } finally {
     if (sent.length) {
       await target.api("deleteMessages", {
@@ -99,13 +152,46 @@ async function transcript(target, scenario) {
   return answers;
 }
 
+/** A black PNG image, as an upload. */
+function png(width, height) {
+  const chunk = (type, data) => {
+    const body = Buffer.concat([Buffer.from(type), data]);
+    const [length, sum] = [Buffer.alloc(4), Buffer.alloc(4)];
+    length.writeUInt32BE(data.length);
+    sum.writeUInt32BE(zlib.crc32(body));
+    return Buffer.concat([length, body, sum]);
+  };
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width, 0);
+  header.writeUInt32BE(height, 4);
+  header[8] = 8; // bits a pixel, all gray
+  const bytes = Buffer.concat([
+    Buffer.from("\x89PNG\r\n\x1a\n", "latin1"),
+    chunk("IHDR", header),
+    chunk("IDAT", zlib.deflateSync(Buffer.alloc((width + 1) * height))),
+    chunk("IEND", Buffer.alloc(0)),
+  ]);
+  return [bytes, "a.png", "image/png"];
+}
+const text = (content) => [Buffer.from(content), "a.txt", "text/plain"];
+const album = (...files) => [
+  {
+    media: files.map(([, , type], index) => ({
+      type: type === "image/png" ? "photo" : "document",
+      media: `attach://file${index}`,
+    })),
+  },
+  Object.fromEntries(files.map((file, index) => [`file${index}`, file])),
+];
+
 const NO_MESSAGE = 2 ** 31 - 1;
 const button = (text, more) => ({
   reply_markup: { inline_keyboard: [[{ text, ...more }]] },
 });
 
 // Each scenario only makes calls; both sides' answers are compared, so there
-// is nothing to expect here. `call` returns the answer's result.
+// is nothing to expect here. `call` returns the answer's result; the second
+// argument is the chat's id.
 const SCENARIOS = {
   "HTML formatting": async (call) => {
     for (const text of [
@@ -250,18 +336,208 @@ const SCENARIOS = {
       },
     });
   },
+  photos: async (call) => {
+    const sent = await call(
+      "sendPhoto",
+      {
+        caption: "<b>one</b>",
+        parse_mode: "HTML",
+        show_caption_above_media: true,
+        has_spoiler: true,
+      },
+      { photo: png(200, 100) },
+    );
+    const small = sent?.photo?.[0].file_id;
+    const edit = { message_id: sent?.message_id, caption: "two" };
+    await call("editMessageCaption", edit);
+    await call("editMessageCaption", edit);
+    await call("editMessageText", { message_id: sent?.message_id, text: "x" });
+    await call("getFile", { file_id: small });
+    await call("sendPhoto", { photo: small });
+    await call("sendPhoto", { photo: small, caption: "x".repeat(1025) });
+    await call("sendDocument", { document: small });
+    await call("sendPhoto", { photo: "nope" });
+    await call("sendPhoto");
+    await call("sendPhoto", {}, { photo: png(100, 2001) });
+  },
+  "photo sizes": async (call) => {
+    const shapes = [
+      [90, 50],
+      [91, 91],
+      [321, 200],
+      [900, 675],
+      [801, 333],
+      [100, 2000],
+      [1281, 720],
+      [3000, 2000],
+    ].map(([width, height]) => png(width, height));
+    await call("sendMediaGroup", ...album(...shapes));
+  },
+  documents: async (call) => {
+    const sent = await call(
+      "sendDocument",
+      { caption: "one", show_caption_above_media: true },
+      { document: text("hello") },
+    );
+    const file_id = sent?.document?.file_id;
+    await call("getFile", { file_id });
+    await call("getFile", { file_id: "nope" });
+    await call("sendPhoto", { photo: file_id });
+    await call("sendDocument", {}, { document: text("") });
+    const { message_id } = sent ?? {};
+    await call(
+      "editMessageMedia",
+      { message_id, media: { type: "document", media: "attach://new" } },
+      { new: text("bye") },
+    );
+    await call("editMessageMedia", {
+      message_id,
+      media: { type: "nope", media: file_id },
+    });
+  },
+  albums: async (call) => {
+    const image = png(100, 60);
+    await call("sendMediaGroup", ...album(image, png(60, 100)));
+    await call("sendMediaGroup", ...album(text("a"), text("b")));
+    await call("sendMediaGroup", ...album(png(100, 61)));
+    await call("sendMediaGroup", ...album(image, text("a")));
+    await call("sendMediaGroup", { media: [] });
+  },
+  "locations, venues and contacts": async (call) => {
+    const place = { latitude: 48.8501, longitude: 2.3501 };
+    await call("sendLocation", place);
+    await call("sendLocation", { ...place, horizontal_accuracy: 12.5 });
+    await call("sendLocation", { ...place, latitude: 91 });
+    await call("sendLocation", { latitude: 1 });
+    await call("sendVenue", { ...place, title: "Title", address: "Address" });
+    await call("sendVenue", { ...place, foursquare_id: "f" });
+    const person = { phone_number: "+15550100", first_name: "Bob" };
+    await call("sendContact", { ...person, last_name: "Ray" });
+    await call("sendContact", { first_name: "Bob" });
+  },
+  polls: async (call) => {
+    const options = [{ text: "a" }, { text: "b" }];
+    const sent = await call("sendPoll", { question: "Which?", options });
+    const stop = { message_id: sent?.message_id };
+    await call("stopPoll", stop);
+    await call("stopPoll", stop);
+    await call("sendPoll", {
+      question: "Right?",
+      options,
+      type: "quiz",
+      correct_option_ids: [1],
+      explanation: "b",
+    });
+    await call("sendPoll", { question: "Right?", options, type: "quiz" });
+    await call("sendPoll", { question: "", options });
+    await call("sendPoll", { question: "Which?", options: [] });
+  },
+  reactions: async (call) => {
+    const { message_id } = (await call("sendMessage", { text: "x" })) ?? {};
+    for (const reaction of [
+      [{ type: "emoji", emoji: "👍" }],
+      [],
+      [{ type: "emoji", emoji: "x" }],
+      [
+        { type: "emoji", emoji: "👍" },
+        { type: "emoji", emoji: "🔥" },
+      ],
+    ]) {
+      await call("setMessageReaction", { message_id, reaction });
+    }
+    await call("setMessageReaction", {
+      message_id: NO_MESSAGE,
+      reaction: [{ type: "emoji", emoji: "👍" }],
+    });
+  },
+  "copies and forwards": async (call, from_chat_id) => {
+    const words = await call("sendMessage", { text: "x" });
+    const photo = await call(
+      "sendPhoto",
+      { caption: "one", show_caption_above_media: true, has_spoiler: true },
+      { photo: png(100, 60) },
+    );
+    const of = (message) => ({ from_chat_id, message_id: message?.message_id });
+    await call("copyMessage", of(words));
+    await call("copyMessage", { ...of(photo), caption: "two" });
+    const forward = await call("forwardMessage", of(photo));
+    await call("forwardMessage", of(forward));
+    const none = { from_chat_id, message_id: NO_MESSAGE };
+    await call("copyMessage", none);
+    await call("forwardMessage", none);
+  },
+  pins: async (call) => {
+    const { message_id } = (await call("sendMessage", { text: "x" })) ?? {};
+    await call("pinChatMessage", { message_id });
+    await call("sendMessage", { text: "y" });
+    await call("getChat");
+    await call("unpinChatMessage", { message_id });
+    await call("getChat");
+    await call("unpinChatMessage");
+    await call("pinChatMessage", { message_id: NO_MESSAGE });
+    // A private chat without topics takes these too.
+    for (const [method, params] of [
+      ["unpinAllChatMessages"],
+      ["unpinAllGeneralForumTopicMessages"],
+      ["unpinAllForumTopicMessages", { message_thread_id: 5 }],
+    ]) {
+      await call("pinChatMessage", { message_id });
+      await call("sendMessage", { text: "z" });
+      await call(method, params);
+      await call("getChat");
+    }
+  },
+  "chat actions": async (call) => {
+    await call("sendChatAction", { action: "typing" });
+    await call("sendChatAction", { action: "nope" });
+    await call("sendChatAction");
+  },
+  // What only groups and channels have; nothing here changes the chat.
+  "methods for groups": async (call, user_id) => {
+    const invite_link = "https://t.me/+nope";
+    for (const [method, params] of [
+      ["banChatMember", { user_id }],
+      ["unbanChatMember", { user_id }],
+      ["restrictChatMember", { user_id, permissions: {} }],
+      ["promoteChatMember", { user_id }],
+      ["setChatAdministratorCustomTitle", { user_id, custom_title: "x" }],
+      ["banChatSenderChat", { sender_chat_id: -1001 }],
+      ["unbanChatSenderChat", { sender_chat_id: -1001 }],
+      ["setChatPermissions", { permissions: {} }],
+      ["createChatInviteLink"],
+      ["exportChatInviteLink"],
+      ["editChatInviteLink", { invite_link }],
+      ["revokeChatInviteLink", { invite_link }],
+      ["approveChatJoinRequest", { user_id }],
+      ["declineChatJoinRequest", { user_id }],
+      ["setChatTitle", { title: "x" }],
+      ["setChatTitle", { title: "" }],
+      ["setChatDescription", { description: "x" }],
+      ["deleteChatPhoto"],
+      ["leaveChat"],
+      ["createForumTopic", { name: "x" }],
+      ["getChatAdministrators"],
+      ["getChatMemberCount"],
+      ["getChatMember", { user_id }],
+      ["getChatMember", { user_id: 1 }],
+    ]) {
+      await call(method, params);
+    }
+    await call("setChatPhoto", {}, { photo: png(200, 200) });
+  },
 };
 
 describe.skipIf(!TOKEN)("answers as Telegram does", () => {
   let server;
   let local;
   let me;
+  let chat;
   const telegram = TOKEN && side(ORIGIN, TOKEN, CHAT, GAP);
 
   beforeAll(async () => {
     me = await telegram.api("getMe");
     if (!me.ok) throw new Error(`getMe: ${me.description}`);
-    const chat = await telegram.api("getChat", { chat_id: CHAT });
+    chat = await telegram.api("getChat", { chat_id: CHAT });
     if (!chat.ok) throw new Error(`getChat: ${chat.description}`);
     // Never post test messages where other people read them.
     if (chat.result.type !== "private") {
@@ -277,7 +553,8 @@ describe.skipIf(!TOKEN)("answers as Telegram does", () => {
       topicsEnabled: me.result.has_topics_enabled ?? false,
       usersCreateTopics: me.result.allows_users_to_create_topics ?? false,
     });
-    const user = await server.createUser();
+    const { username } = chat.result;
+    const user = await server.createUser(username && { username });
     await server.sendDirectMessage(user, "/start");
     local = side(server.origin, token, user);
   }, 30_000);
@@ -287,6 +564,14 @@ describe.skipIf(!TOKEN)("answers as Telegram does", () => {
   it("getMe's fields", async () => {
     const { result } = await local.api("getMe");
     expect(Object.keys(result)).toEqual(Object.keys(me.result));
+  });
+
+  // Telegram shows more, as the person's settings and profile have it.
+  it("getChat's fields", async () => {
+    const { result } = await local.api("getChat", { chat_id: local.chat });
+    expect(Object.keys(chat.result)).toEqual(
+      expect.arrayContaining(Object.keys(result)),
+    );
   });
 
   it.each(Object.entries(SCENARIOS))(
