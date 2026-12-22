@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { startTestServer } from "../src/index.js";
-import { readRichMessage } from "../src/rich.js";
+import { readRichMessage, richMessageButtons } from "../src/rich.js";
 import {
   makeContext,
   renderDraft,
@@ -143,6 +143,61 @@ describe("Markdown", () => {
   });
 });
 
+describe("Markdown in <details> and <tg-collage>", () => {
+  const nested =
+    "<details><summary>In</summary>\n\nx\n\n</details>\n</details>";
+  const inner = {
+    type: "details",
+    summary: "In",
+    blocks: [paragraph("x")],
+  };
+
+  it("leaves a nested block its own summary", () => {
+    expect(markdown(`<details>\n\nText\n\n${nested}`)).toEqual([
+      { type: "details", summary: "", blocks: [paragraph("Text"), inner] },
+    ]);
+    expect(
+      markdown(`<details>\n\n${nested.replace(/<\/details>$/, "")}
+<summary>Out</summary>\n</details>`),
+    ).toEqual([{ type: "details", summary: "Out", blocks: [inner] }]);
+  });
+
+  it("reads a summary that has attributes", () => {
+    expect(
+      markdown('<details><summary class="x">Sum</summary>\n\nx\n\n</details>'),
+    ).toEqual([{ type: "details", summary: "Sum", blocks: [paragraph("x")] }]);
+  });
+
+  it("leaves a figure in a collage its own caption", () => {
+    const figure =
+      '<figure><img src="https://e.com/a.png"><figcaption>One</figcaption></figure>';
+    const [collage] = markdown(
+      `<tg-collage>\n${figure}\n<figcaption>All</figcaption>\n</tg-collage>`,
+    );
+    expect(collage).toMatchObject({
+      type: "collage",
+      blocks: [{ type: "photo", caption: { text: "One" } }],
+      caption: { text: "All" },
+    });
+  });
+});
+
+describe("names every JavaScript object has", () => {
+  it.each(["constructor", "valueOf", "toString"])(
+    "takes %s as any unknown name",
+    (name) => {
+      expect(html(`a <${name}>x</${name}> b`)).toEqual([paragraph("a x b")]);
+      expect(markdown(`a &${name}; b`)).toEqual([paragraph(`a &${name}; b`)]);
+      expect(() => html(`<tg-button type="${name}">x</tg-button>`)).toThrow(
+        `a tg-button of type "${name}"`,
+      );
+      expect(() =>
+        blocks({ blocks: [{ type: "paragraph", text: { type: name } }] }),
+      ).toThrow("Unsupported rich text type");
+    },
+  );
+});
+
 describe("HTML", () => {
   it("reads details and a row of buttons", () => {
     expect(
@@ -224,6 +279,21 @@ describe("sendRichMessage", () => {
     expect(await answer(images(51).join("\n\n"))).toBe(
       "Bad Request: RICH_MESSAGE_MEDIA_TOO_MANY",
     );
+  });
+
+  it("refuses nesting too deep to walk as too deep", async () => {
+    const { send } = await setup();
+    for (const message of [
+      { markdown: `${">".repeat(17)}x` },
+      { markdown: `${">".repeat(5000)}x` },
+      { html: `${"<b>".repeat(8000)}x` },
+      { html: `${"<blockquote>".repeat(2600)}x` },
+    ]) {
+      expect(await send(message)).toMatchObject({
+        status: 400,
+        description: "Bad Request: RICH_MESSAGE_DEPTH_INVALID",
+      });
+    }
   });
 
   it("carries media by URL, by file_id and from its media list", async () => {
@@ -408,6 +478,50 @@ describe("buttons in a rich message", () => {
   });
 });
 
+describe("the order of a rich message's buttons", () => {
+  it("is top to bottom, whether in a row, a text or a caption", () => {
+    const text = (name) => ({
+      type: "button",
+      button: { text: name, callback_data: name },
+    });
+    const row = (...names) => ({
+      type: "buttons",
+      buttons: names.map((name) => text(name).button),
+    });
+    const message = {
+      blocks: [
+        { type: "paragraph", text: ["see ", text("1")] },
+        row("2", "3"),
+        {
+          type: "details",
+          summary: text("4"),
+          blocks: [{ type: "paragraph", text: text("5") }, row("6")],
+        },
+        { type: "blockquote", blocks: [row("7")], credit: text("8") },
+        { type: "table", caption: text("9"), cells: [[{ text: text("10") }]] },
+        {
+          type: "collage",
+          blocks: [row("11")],
+          caption: { text: text("12"), credit: text("13") },
+        },
+        { type: "list", items: [{ blocks: [row("14")] }] },
+        {
+          type: "expandable_blockquote",
+          blocks: [{ type: "paragraph", text: text("15") }],
+        },
+      ],
+    };
+    const { blocks: made } = readRichMessage(message, {
+      input: () => () => ({}),
+      source: () => ({}),
+      user: () => null,
+    })();
+    expect(
+      richMessageButtons({ blocks: made }).map(({ text }) => text),
+    ).toEqual(Array.from({ length: 15 }, (_, index) => String(index + 1)));
+  });
+});
+
 describe("drafts", () => {
   it("shows a draft for 30 seconds, or until the bot sends a message", async () => {
     const { server, api } = await setup({
@@ -488,6 +602,42 @@ describe("drafts", () => {
       text: "partial",
       stopped: true,
     });
+  });
+
+  it("says that a rich draft reads right to left", async () => {
+    const { server, api } = await setup();
+    await api("sendRichMessageDraft", {
+      chat_id: OWNER,
+      draft_id: 1,
+      rich_message: { markdown: "x", is_rtl: true },
+    });
+    expect((await server.getDraft(OWNER)).rich_message).toEqual({
+      blocks: [paragraph("x")],
+      is_rtl: true,
+    });
+  });
+
+  it("shows a stopped draft_id again in the next answer", async () => {
+    const { server, api } = await setup();
+    const draft = () =>
+      api("sendMessageDraft", {
+        chat_id: OWNER,
+        draft_id: 1,
+        text: "partial",
+        can_stop: true,
+      });
+    for (const next of [
+      () => api("sendMessage", { chat_id: OWNER, text: "stopped" }),
+      () => server.sendDirectMessage(OWNER, "another question"),
+    ]) {
+      await draft();
+      await server.stopDraft(OWNER);
+      await draft();
+      expect(await server.getDraft(OWNER)).toBeNull();
+      await next();
+      await draft();
+      expect(await server.getDraft(OWNER)).toMatchObject({ draft_id: 1 });
+    }
   });
 
   it("belongs to private chats and takes no new files", async () => {
