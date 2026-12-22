@@ -6,6 +6,8 @@
  * in docs/telegram-behavior.md.
  */
 
+import { checkLink, linkUserId } from "./links.js";
+
 export class FormattingError extends Error {}
 
 const utf8Length = (text) => Buffer.byteLength(text, "utf8");
@@ -177,17 +179,20 @@ function validateRanges(text, entities) {
   }
 }
 
-function linkEntity(url, offset, length) {
-  const mention = /^tg:\/\/user\?id=(\d+)$/.exec(url);
-  if (mention) {
-    return {
-      type: "text_mention",
-      offset,
-      length,
-      user: { id: Number(mention[1]) },
-    };
+/**
+ * The entities a link in parse_mode text makes: a mention for a user's link,
+ * else a text link with the URL as Telegram rewrites it, or none for a URL it
+ * does not take (LinkManager::get_checked_link).
+ */
+function linkEntities(url, offset, length) {
+  const id = linkUserId(url);
+  if (id !== null) {
+    return [{ type: "text_mention", offset, length, user: { id } }];
   }
-  return { type: "text_link", offset, length, url };
+  const checked = checkLink(url);
+  return checked.error
+    ? []
+    : [{ type: "text_link", offset, length, url: checked.url }];
 }
 
 /**
@@ -403,6 +408,10 @@ export function parseHtml(input) {
             });
           }
         }
+      } else if (open.name === "a") {
+        // Without an href, the text is the URL.
+        const url = open.entity.href || text.slice(open.offset);
+        entities.push(...linkEntities(url, open.offset, length));
       } else if (open.entity) {
         entities.push({ ...open.entity, offset: open.offset, length });
       }
@@ -418,8 +427,7 @@ export function parseHtml(input) {
     const attributes = parseAttributes(tag.slice(name.length), byteOffset);
     let entity = { type: HTML_TAGS[name] };
     if (name === "a") {
-      if (!attributes.href) entity = null;
-      else entity = linkEntity(attributes.href, 0, 0);
+      entity = { type: "text_link", href: attributes.href };
     } else if (name === "span") {
       if (attributes.class !== "tg-spoiler")
         fail(
@@ -624,12 +632,24 @@ export function parseMarkdownV2(input) {
         input[index + 1] !== "("
       )
         fail("The entity must contain a tg://emoji or tg://time URL");
-      if (top < 0 || top !== open.length - 1 || input[index + 1] !== "(") {
+      if (top < 0 || top !== open.length - 1) {
         fail(
           `Character ']' is reserved and must be escaped with the preceding '\\'`,
         );
       }
       const [entry] = open.splice(top, 1);
+      if (input[index + 1] !== "(") {
+        // Without a URL, the text is the URL.
+        entities.push(
+          ...linkEntities(
+            text.slice(entry.offset),
+            entry.offset,
+            text.length - entry.offset,
+          ),
+        );
+        index += 1;
+        continue;
+      }
       let close = index + 2;
       let url = "";
       while (close < input.length && input[close] !== ")") {
@@ -645,7 +665,7 @@ export function parseMarkdownV2(input) {
         if (!entity) fail("Invalid tg://emoji or tg://time URL specified");
         entities.push({ ...entity, offset: entry.offset, length });
       } else {
-        entities.push(linkEntity(url, entry.offset, length));
+        entities.push(...linkEntities(url, entry.offset, length));
       }
       index = close + 1;
       continue;
@@ -737,14 +757,24 @@ export function parseMarkdown(input) {
       continue;
     }
     if (char === "[") {
-      const match = /^\[([^\]]*)\]\(([^)]*)\)/.exec(input.slice(index));
-      if (!match)
+      const close = input.indexOf("]", index + 1);
+      if (close < 0)
         fail(
           `Can't find end of the entity starting at byte offset ${byteOffset(index)}`,
         );
-      entities.push(linkEntity(match[2], text.length, match[1].length));
-      text += match[1];
-      index += match[0].length;
+      const body = input.slice(index + 1, close);
+      index = close + 1;
+      // A link without text is none, and what follows it stays text.
+      if (body === "") continue;
+      let url = body;
+      if (input[index] === "(") {
+        // A URL without its ")" goes on to the end.
+        const end = input.indexOf(")", index);
+        url = input.slice(index + 1, end < 0 ? undefined : end);
+        index = end < 0 ? input.length : end + 1;
+      }
+      entities.push(...linkEntities(url, text.length, body.length));
+      text += body;
       continue;
     }
     text += char;
