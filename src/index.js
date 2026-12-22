@@ -1368,8 +1368,9 @@ const MAX_DOWNLOAD = 20 * MB;
  * Refuse an upload over the Bot API's limits, and a photo whose "width and
  * height must not exceed 10000 in total", with a "ratio [of] at most 20"
  * (https://core.telegram.org/bots/api#sendphoto). An image whose header is
- * unreadable passes. UNVERIFIED: the errors, which the docs do not name; they
- * are those bots report.
+ * unreadable passes, so a test may send any bytes; Telegram answers bytes that
+ * are no image with IMAGE_PROCESS_FAILED. UNVERIFIED: the error for the size,
+ * which the docs do not name; it is the one bots report.
  */
 function requireUploadable(bytes, kind) {
   if (bytes.length > (kind === "photo" ? MAX_PHOTO_UPLOAD : MAX_UPLOAD)) {
@@ -5570,10 +5571,13 @@ export async function startTestServer({
 
   /** Where a bot downloads a file, under its own file_id. */
   function filePath(file, fileId) {
-    const extension = PHOTO_KINDS.has(file.kind)
-      ? "jpg"
-      : (MEMBER_MEDIA[file.kind]?.ext ?? "mp4");
-    return `${FILE_TYPES[file.kind].directory}/${fileId}.${extension}`;
+    let extension = `.${MEMBER_MEDIA[file.kind]?.ext ?? "mp4"}`;
+    if (PHOTO_KINDS.has(file.kind)) extension = ".jpg";
+    // A named file keeps its name's extension, or has none.
+    else if (file.file_name) {
+      extension = /\.[a-z0-9-]+$/i.exec(file.file_name)?.[0] ?? "";
+    }
+    return `${FILE_TYPES[file.kind].directory}/${fileId}${extension}`;
   }
 
   /**
@@ -5669,6 +5673,9 @@ export async function startTestServer({
     const named = namedFile(p, value);
     if (named === null) return null;
     if (Buffer.isBuffer(named)) {
+      if (named.length === 0) {
+        throw new TelegramError(400, "Bad Request: file must be non-empty");
+      }
       requireUploadable(named, kind);
       return registerFile(named, kind, meta);
     }
@@ -6339,10 +6346,7 @@ export async function startTestServer({
       }
       requireEditable(chat, entry, caller, "poll");
       if (entry.message.poll.is_closed) {
-        throw new TelegramError(
-          400,
-          "Bad Request: poll has already been closed",
-        );
+        throw new TelegramError(400, "Bad Request: poll can't be stopped");
       }
       requireButtonData(checkedMarkup(markup));
       entry.message.poll.is_closed = true;
@@ -6849,7 +6853,11 @@ export async function startTestServer({
           : "Bad Request: invalid location specified",
       );
       return sendFrom(p, caller, () => ({
-        location: { ...location(), ...liveLocation(p) },
+        location: {
+          ...location(),
+          ...liveLocation(p),
+          ...accuracyField(streamDouble(String(p.horizontal_accuracy ?? ""))),
+        },
       }));
     },
     sendVenue: (p, caller) => {
@@ -6857,21 +6865,23 @@ export async function startTestServer({
         p,
         "Bad Request: wrong venue location specified",
       );
-      // UNVERIFIED: Telegram's Bot API and TDLib do not check these; the
-      // answer for an empty title or address is not documented.
-      if (!p.title || !p.address) {
-        throw new TelegramError(
-          400,
-          "Bad Request: venue needs title and address",
-        );
-      }
+      // Telegram sends a venue without a title or address too, and names one
+      // provider, Foursquare before Google (process_send_venue_query).
+      const text = (name) => trimSpaces(cleanInput(String(p[name] ?? "")));
+      const provider = ["foursquare", "google_place"].find(
+        (name) => text(`${name}_id`) || text(`${name}_type`),
+      );
+      const place = ["id", "type"]
+        .map((field) => `${provider}_${field}`)
+        .filter(text);
       return sendFrom(p, caller, () => {
         const point = location();
         return {
           venue: {
             location: point,
-            title: String(p.title),
-            address: String(p.address),
+            title: text("title"),
+            address: text("address"),
+            ...Object.fromEntries(place.map((name) => [name, text(name)])),
           },
           location: point,
         };
@@ -7205,7 +7215,7 @@ export async function startTestServer({
       const chat = botChat(p.chat_id, caller, { readOnly: true });
       let entry = botMessage(chat, p.message_id, caller);
       if (!entry || entry.deleted) {
-        throw new TelegramError(400, "Bad Request: MESSAGE_ID_INVALID");
+        throw new TelegramError(400, "Bad Request: message to react not found");
       }
       const group = entry.message.media_group_id;
       if (group) {
@@ -8734,9 +8744,6 @@ export async function startTestServer({
         "Wrong live location proximity alert radius specified",
       );
     }
-    const held = Number.isFinite(accuracy)
-      ? Math.ceil(Math.min(Math.max(accuracy, 0), 1500))
-      : 0;
     return {
       latitude,
       longitude,
@@ -8747,8 +8754,17 @@ export async function startTestServer({
             ...(radius > 0 ? { proximity_alert_radius: radius } : {}),
           }
         : {}),
-      ...(held > 0 ? { horizontal_accuracy: held } : {}),
+      ...accuracyField(accuracy),
     };
+  }
+
+  /**
+   * horizontal_accuracy as Telegram keeps it: whole meters, rounded up, and at
+   * most 1500; none for nothing or less (Location.cpp fix_accuracy).
+   */
+  function accuracyField(meters) {
+    if (!Number.isFinite(meters) || meters <= 0) return {};
+    return { horizontal_accuracy: Math.ceil(Math.min(meters, 1500)) };
   }
 
   /**

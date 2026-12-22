@@ -924,7 +924,7 @@ describe("polls, forwards and media", () => {
     expect((await stop()).result.is_closed).toBe(true);
     expect(await stop()).toMatchObject({
       status: 400,
-      description: "Bad Request: poll has already been closed",
+      description: "Bad Request: poll can't be stopped",
     });
   });
 
@@ -1092,7 +1092,7 @@ describe("polls, forwards and media", () => {
       }),
     ).toMatchObject({
       status: 400,
-      description: "Bad Request: poll has already been closed",
+      description: "Bad Request: poll can't be stopped",
     });
   });
 
@@ -2425,7 +2425,7 @@ describe("each bot is itself", () => {
       },
       setMessageReaction: {
         status: 400,
-        description: "Bad Request: MESSAGE_ID_INVALID",
+        description: "Bad Request: message to react not found",
       },
       forwardMessage: {
         status: 400,

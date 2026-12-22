@@ -775,9 +775,9 @@ may have an `explanation`, formatted with `explanation_parse_mode` or `explanati
 sees them and the explanation in the poll, in forwards, replies and pins too: the bot that sent it
 itself, not as a forward, or a bot in a private chat
 ([Poll](https://core.telegram.org/bots/api#poll)). Once it is closed every bot sees them. `stopPoll`
-closes a poll once; a poll in a message the bot can't edit (see [Editing](#editing)) fails with
-`poll can't be stopped`. The bot that stopped it and the bot that sent it then get the closed poll
-as a `poll` update, as [Update](https://core.telegram.org/bots/api#update) says. A channel takes
+closes a poll once; a closed poll, or one in a message the bot can't edit (see [Editing](#editing)),
+fails with `poll can't be stopped`. The bot that stopped it and the bot that sent it then get the
+closed poll as a `poll` update, as [Update](https://core.telegram.org/bots/api#update) says. A channel takes
 anonymous polls only (`non-anonymous polls can't be sent to channel chats`).
 
 Members vote with the `vote` test action, checked as Telegram's app checks a vote (TDLib's
@@ -836,7 +836,11 @@ photos have one size here. A photo, live photo, video or animation keeps `has_sp
 `has_media_spoiler`, and `show_caption_above_media` while it has a caption; an edit that does not
 repeat `show_caption_above_media` puts the caption below again.
 
-A location with `live_period` is a
+Telegram moves the coordinates a bot sends by up to a few meters: 48.85, 2.35 comes back as
+48.850013, 2.350002. No rule for it was found, so this server returns them as they were given;
+compare them with a tolerance. `horizontal_accuracy` is held to 1500 meters and rounded up to whole
+meters. A venue may lack its `title` or `address`, which are then empty, and keeps its Foursquare or
+Google `id` and `type`, Foursquare's if both are given. A location with `live_period` is a
 live location with its `heading` and `proximity_alert_radius`, refused out of Telegram's ranges, and
 off the map with `invalid live location specified`. Coordinates are read by their leading number
 (`12abc` is 12, and text without one is 0), and a point off the map is refused only after the chat
@@ -866,7 +870,9 @@ this server does not fetch it and stores a one-byte file instead. A file sent ag
 a photo cannot stand in for any other kind, nor any other kind for a photo
 (`can't use file of type Photo as Document`), and a document, video or the like sent by another
 method stays what it was; a live photo's video sent on its own is a video. `getFile`'s `file_path`
-starts with the directory TDLib keeps that kind of file in, such as `photos/`, `voice/` or `music/`.
+starts with the directory TDLib keeps that kind of file in, such as `photos/`, `voice/` or `music/`,
+and ends with the extension of the file's name, if it was given a name. An empty upload fails with
+`file must be non-empty`.
 The control API shows messages with the first bot's file_ids. A member posts an earlier file again
 by any bot's file_id for it (`fileId`): the message keeps its kind, `file_unique_id` and what its
 first sender said, and needs the permission for that kind. A new upload of the same bytes is a new
@@ -874,9 +880,10 @@ file with a new `file_unique_id`.
 
 A bot uploads photos of up to 10 MB and other files of up to 50 MB, and a photo's sides add up to at
 most 10000 with a ratio of at most 20, as the Bot API docs say; an image whose header this server
-cannot read passes. Unverified: the errors, here `Request Entity Too Large` (413) and
-`PHOTO_INVALID_DIMENSIONS`, which bots report. `getFile` on a file over 20 MB fails with
-`file is too big`, as in the Bot API server.
+cannot read passes, so a test may send any bytes as a photo, where Telegram answers
+`IMAGE_PROCESS_FAILED`. Wrong sides fail with `PHOTO_INVALID_DIMENSIONS`. Unverified: the error for
+the bytes, here `Request Entity Too Large` (413), which bots report. `getFile` on a file over 20 MB
+fails with `file is too big`, as in the Bot API server.
 
 Telegram's docs: [sending files](https://core.telegram.org/bots/api#sending-files).
 
