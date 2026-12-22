@@ -98,13 +98,25 @@ const MEDIA_PERMISSIONS = Object.freeze([
 const ALL_PERMISSIONS = Object.freeze(
   Object.fromEntries(PERMISSION_KEYS.map((key) => [key, true])),
 );
-const NO_GIFTS = Object.freeze({
-  unlimited_gifts: false,
-  limited_gifts: false,
-  unique_gifts: false,
-  premium_subscription: false,
-  gifts_from_channels: false,
-});
+const giftTypes = (accepted) =>
+  Object.freeze({
+    unlimited_gifts: accepted,
+    limited_gifts: accepted,
+    unique_gifts: accepted,
+    premium_subscription: accepted,
+    gifts_from_channels: accepted,
+  });
+const NO_GIFTS = giftTypes(false);
+const ALL_GIFTS = giftTypes(true);
+
+/**
+ * The accent color of a chat that chose none: its id, without a channel's or
+ * supergroup's -100 prefix, modulo 7 (TDLib AccentColorId.h).
+ */
+function accentColor(id) {
+  const bare = Math.abs(id);
+  return (bare > 1_000_000_000_000 ? bare - 1_000_000_000_000 : bare) % 7;
+}
 
 /**
  * A ChatPermissions object as Telegram's Bot API server reads it
@@ -3286,6 +3298,11 @@ export async function startTestServer({
       );
     }
     requirePinRights(chat, caller);
+    // Telegram unpins every message of a private chat without topics, whatever
+    // topic is named.
+    if (chat.type === "private" && !topicsOf(chat)) {
+      return methods.unpinAllChatMessages(p, caller);
+    }
     if (!topicsOf(chat)) {
       throw new TelegramError(400, "Bad Request: chat doesn't have topics");
     }
@@ -3437,7 +3454,7 @@ export async function startTestServer({
 
   /** promoteChatMember and unbanChatMember work only there. */
   function requireSupergroupOrChannel(chat) {
-    if (chat.type === "group") {
+    if (["group", "private"].includes(chat.type)) {
       throw new TelegramError(
         400,
         "Bad Request: method is available only in supergroup and channel chats",
@@ -3534,8 +3551,24 @@ export async function startTestServer({
     else chat.joinedVia.delete(Number(userId));
   }
 
+  /** A private chat has none (TDLib can_manage_dialog_join_requests). */
+  function requireJoinRequests(chat) {
+    if (chat.type === "private") {
+      throw new TelegramError(
+        400,
+        "Bad Request: the chat can't have join requests",
+      );
+    }
+  }
+
   /** Managing invite links needs the can_invite_users administrator right. */
   function requireInviteRights(chat, caller) {
+    if (chat.type === "private") {
+      throw new TelegramError(
+        400,
+        "Bad Request: can't invite members to a private chat",
+      );
+    }
     if (!hasRight(chat, caller.id, "can_invite_users")) {
       throw new TelegramError(
         400,
@@ -6013,7 +6046,7 @@ export async function startTestServer({
         );
         if (!entry) throw new TelegramError(400, "Bad Request: chat not found");
         const common = {
-          accent_color_id: 0,
+          accent_color_id: accentColor(entry.id),
           max_reaction_count: 11,
           accepted_gift_types: { ...NO_GIFTS },
         };
@@ -6055,7 +6088,7 @@ export async function startTestServer({
             ? { invite_link: primaryLink(chat, caller).invite_link }
             : {}),
           ...(chat.photo ? { photo: chatPhotoObject(chat.photo) } : {}),
-          accent_color_id: 0,
+          accent_color_id: accentColor(chat.id),
           max_reaction_count: 11,
           accepted_gift_types: { ...NO_GIFTS },
         };
@@ -6075,27 +6108,43 @@ export async function startTestServer({
         type: "private",
         first_name: user.first_name,
         ...(user.last_name ? { last_name: user.last_name } : {}),
-        ...(user.username ? { username: user.username } : {}),
+        ...(user.username
+          ? { username: user.username, active_usernames: [user.username] }
+          : {}),
+        ...(user.is_bot ? {} : { can_send_gift: true }),
         ...(user.bio ? { bio: user.bio } : {}),
         ...(photo ? { photo: chatPhotoObject(photo) } : {}),
         ...(pinned ? { pinned_message: pinnedMessage(pinned.message) } : {}),
-        accent_color_id: 0,
+        accent_color_id: accentColor(user.id),
         max_reaction_count: 11,
-        accepted_gift_types: { ...NO_GIFTS },
+        // A person accepts every gift until they choose otherwise.
+        accepted_gift_types: { ...(user.is_bot ? NO_GIFTS : ALL_GIFTS) },
       };
     },
     // The bot reads its own status with Read access, anyone else's with
     // ReadMembers (process_get_chat_member_query).
     getChatMember: (p, caller) => {
       const userId = userIdParam(p.user_id);
-      const chat = requireChat(p.chat_id, caller, {
+      const chat = botChat(p.chat_id, caller, {
         readOnly: userId === caller.id,
       });
+      if (chat.type === "private") {
+        if (![chat.id, caller.id].includes(userId)) {
+          throw new TelegramError(400, "Bad Request: member not found");
+        }
+        return { user: userObject(requireUser(userId)), status: "member" };
+      }
       return chatMemberObject(chat, userId, caller);
     },
     // Other bots are left out unless return_bots is set.
     getChatAdministrators: (p, caller) => {
-      const chat = requireChat(p.chat_id, caller);
+      const chat = botChat(p.chat_id, caller);
+      if (chat.type === "private") {
+        throw new TelegramError(
+          400,
+          "Bad Request: there are no administrators in the private chat",
+        );
+      }
       return [...chat.members.entries()]
         .filter(([, m]) => ["creator", "administrator"].includes(m.status))
         .filter(
@@ -6105,7 +6154,9 @@ export async function startTestServer({
         .map(([id]) => chatMemberObject(chat, id, caller));
     },
     getChatMemberCount: (p, caller) => {
-      const chat = requireChat(p.chat_id, caller);
+      const chat = botChat(p.chat_id, caller);
+      // Its two sides (Client.cpp process_get_chat_member_count_query).
+      if (chat.type === "private") return 2;
       return [...chat.members.keys()].filter((id) => isInChat(chat, id)).length;
     },
     getUserProfilePhotos: (p) => {
@@ -6488,11 +6539,11 @@ export async function startTestServer({
         p.permissions,
         p.use_independent_chat_permissions,
       );
-      const chat = requireChat(p.chat_id, caller);
-      if (chat.type === "channel") {
+      const chat = botChat(p.chat_id, caller);
+      if (["channel", "private"].includes(chat.type)) {
         throw new TelegramError(
           400,
-          "Bad Request: can't change channel chat permissions",
+          `Bad Request: can't change ${chat.type} chat permissions`,
         );
       }
       requireRight(
@@ -6505,10 +6556,16 @@ export async function startTestServer({
       return true;
     },
     leaveChat: (p, caller) => {
-      const chat = requireChat(p.chat_id, caller, {
+      const chat = botChat(p.chat_id, caller, {
         readOnly: true,
         readsUpgraded: true,
       });
+      if (chat.type === "private") {
+        throw new TelegramError(
+          400,
+          "Bad Request: chat member status can't be changed in private chats",
+        );
+      }
       // TDLib refuses to leave a basic group that was upgraded.
       if (chat.migratedTo != null) {
         throw new TelegramError(400, "Bad Request: chat is deactivated");
@@ -6559,7 +6616,7 @@ export async function startTestServer({
         p.permissions,
         p.use_independent_chat_permissions,
       );
-      const chat = requireChat(p.chat_id, caller);
+      const chat = botChat(p.chat_id, caller);
       if (chat.type !== "supergroup") {
         throw new TelegramError(
           400,
@@ -6588,7 +6645,13 @@ export async function startTestServer({
     },
     banChatMember: (p, caller) => {
       const userId = userIdParam(p.user_id);
-      const chat = requireChat(p.chat_id, caller);
+      const chat = botChat(p.chat_id, caller);
+      if (chat.type === "private") {
+        throw new TelegramError(
+          400,
+          "Bad Request: can't ban members in private chats",
+        );
+      }
       const user = requireUser(userId);
       assertCanModerate(chat, userId, { caller });
       const before = memberStatus(chat, userId);
@@ -6624,7 +6687,7 @@ export async function startTestServer({
     },
     unbanChatMember: (p, caller) => {
       const userId = userIdParam(p.user_id);
-      const chat = requireChat(p.chat_id, caller);
+      const chat = botChat(p.chat_id, caller);
       requireSupergroupOrChannel(chat);
       requireRight(
         chat,
@@ -6655,7 +6718,8 @@ export async function startTestServer({
     // none for it (`query`).
     approveChatJoinRequest: (p, caller, { query = false } = {}) => {
       const userId = userIdParam(p.user_id);
-      const chat = requireChat(p.chat_id, query ? null : caller);
+      const chat = query ? requireChat(p.chat_id) : botChat(p.chat_id, caller);
+      requireJoinRequests(chat);
       requireRight(
         chat,
         caller,
@@ -6692,7 +6756,8 @@ export async function startTestServer({
     },
     declineChatJoinRequest: (p, caller, { query = false } = {}) => {
       const userId = userIdParam(p.user_id);
-      const chat = requireChat(p.chat_id, query ? null : caller);
+      const chat = query ? requireChat(p.chat_id) : botChat(p.chat_id, caller);
+      requireJoinRequests(chat);
       requireRight(
         chat,
         caller,
@@ -6712,7 +6777,7 @@ export async function startTestServer({
       return true;
     },
     createChatInviteLink: (p, caller) => {
-      const chat = requireChat(p.chat_id, caller);
+      const chat = botChat(p.chat_id, caller);
       // TDLib refuses a member_limit with creates_join_request before it
       // checks the bot's rights.
       const fields = inviteLinkFields(p);
@@ -6720,7 +6785,7 @@ export async function startTestServer({
       return { ...addInviteLink(chat, caller, fields) };
     },
     exportChatInviteLink: (p, caller) => {
-      const chat = requireChat(p.chat_id, caller);
+      const chat = botChat(p.chat_id, caller);
       requireInviteRights(chat, caller);
       return replacePrimaryLink(chat, caller).invite_link;
     },
@@ -6894,7 +6959,7 @@ export async function startTestServer({
     },
     promoteChatMember: (p, caller) => {
       const userId = userIdParam(p.user_id);
-      const chat = requireChat(p.chat_id, caller);
+      const chat = botChat(p.chat_id, caller);
       requireSupergroupOrChannel(chat);
       requireUser(userId);
       if (!hasRight(chat, caller.id, "can_promote_members")) {
@@ -6947,8 +7012,8 @@ export async function startTestServer({
     },
     setChatAdministratorCustomTitle: (p, caller) => {
       const userId = userIdParam(p.user_id);
-      const chat = requireChat(p.chat_id, caller);
-      if (chat.type === "channel") {
+      const chat = botChat(p.chat_id, caller);
+      if (["channel", "private"].includes(chat.type)) {
         throw new TelegramError(
           400,
           "Bad Request: method is available only in groups and supergroups",
@@ -6993,7 +7058,7 @@ export async function startTestServer({
     // setting the current title again succeeds without a change
     // (DialogManager.cpp set_dialog_title).
     setChatTitle: (p, caller) => {
-      const chat = requireChat(p.chat_id, caller);
+      const chat = botChat(p.chat_id, caller);
       const title = trimSpaces(
         stripEmpty(p.title, 128).replace(/[ \n\u00a0]+/g, " "),
       );
@@ -7012,7 +7077,7 @@ export async function startTestServer({
     // The description is cut to 255 characters (ChatManager.cpp
     // set_channel_description).
     setChatDescription: (p, caller) => {
-      const chat = requireChat(p.chat_id, caller);
+      const chat = botChat(p.chat_id, caller);
       requireInfoRight(chat, caller, "set chat description");
       const description = stripEmpty(p.description, 255);
       if (description === (chat.description ?? "")) {
@@ -7025,7 +7090,7 @@ export async function startTestServer({
       return true;
     },
     setChatPhoto: (p, caller) => {
-      const chat = requireChat(p.chat_id, caller);
+      const chat = botChat(p.chat_id, caller);
       requireInfoRight(chat, caller, "change chat photo");
       if (!Buffer.isBuffer(p.photo)) {
         throw new TelegramError(
@@ -7041,7 +7106,7 @@ export async function startTestServer({
       return true;
     },
     deleteChatPhoto: (p, caller) => {
-      const chat = requireChat(p.chat_id, caller);
+      const chat = botChat(p.chat_id, caller);
       requireInfoRight(chat, caller, "change chat photo");
       if (!chat.photo) {
         throw new TelegramError(400, "Bad Request: CHAT_NOT_MODIFIED");
@@ -7055,7 +7120,7 @@ export async function startTestServer({
     },
     // An edit sets every field of the link; one left out takes its default.
     editChatInviteLink: (p, caller) => {
-      const chat = requireChat(p.chat_id, caller);
+      const chat = botChat(p.chat_id, caller);
       requireInviteRights(chat, caller);
       const fields = inviteLinkFields(p);
       if (String(p.invite_link ?? "") === "") {
@@ -7216,7 +7281,7 @@ export async function startTestServer({
     // Revokes a link the bot created; a revoked primary link is replaced by
     // a new one.
     revokeChatInviteLink: (p, caller) => {
-      const chat = requireChat(p.chat_id, caller);
+      const chat = botChat(p.chat_id, caller);
       requireInviteRights(chat, caller);
       if (String(p.invite_link ?? "") === "") {
         throw new TelegramError(
@@ -8841,6 +8906,13 @@ export async function startTestServer({
   /** Changing a chat's title, description or photo needs can_change_info. */
   /** `change` names the call in TDLib's text, e.g. "change chat title". */
   function requireInfoRight(chat, caller, change) {
+    if (chat.type === "private") {
+      const what = change.split(" ").at(-1);
+      throw new TelegramError(
+        400,
+        `Bad Request: can't change private chat ${what}`,
+      );
+    }
     requireRight(
       chat,
       caller,

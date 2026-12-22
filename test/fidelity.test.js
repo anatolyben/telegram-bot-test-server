@@ -2238,3 +2238,148 @@ it("keeps promotion and unbanning to supergroups and channels, and needs an admi
     description: "Bad Request: CHAT_ADMIN_REQUIRED",
   });
 });
+
+// Each expected answer is Telegram's own, recorded with test/live.test.js.
+describe("answers recorded in a private chat", () => {
+  async function privateSetup() {
+    const { server, api } = await setup();
+    const ann = await server.createUser({ username: "ann_test" });
+    await server.sendDirectMessage(ann, "/start");
+    const call = (method, params) => api(method, { chat_id: ann, ...params });
+    const upload = async (method, params, files) => {
+      const form = new FormData();
+      const fields = { chat_id: ann, ...params };
+      for (const [name, value] of Object.entries(fields)) {
+        form.append(
+          name,
+          typeof value === "object" ? JSON.stringify(value) : String(value),
+        );
+      }
+      for (const [name, [bytes, fileName]] of Object.entries(files)) {
+        form.append(name, new Blob([bytes]), fileName);
+      }
+      const response = await fetch(`${server.origin}/bot${TOKEN}/${method}`, {
+        method: "POST",
+        body: form,
+      });
+      return response.json();
+    };
+    return { server, ann, call, upload };
+  }
+
+  /** The header of a PNG image, which is all this server reads. */
+  function png(width, height) {
+    const bytes = Buffer.alloc(33);
+    bytes.write("\x89PNG", "latin1");
+    bytes.writeUInt32BE(width, 16);
+    bytes.writeUInt32BE(height, 20);
+    return [bytes, "a.png"];
+  }
+  const sizes = ({ photo }) =>
+    photo.map(({ width, height }) => `${width}x${height}`).join(" ");
+
+  it("answers the methods for groups and channels", async () => {
+    const { ann, call, upload } = await privateSetup();
+    const user = { user_id: ann };
+    const link = { invite_link: "https://t.me/+nope" };
+    const supergroups =
+      "method is available only in supergroup and channel chats";
+    const invites = "can't invite members to a private chat";
+    const requests = "the chat can't have join requests";
+    for (const [method, params, reason] of [
+      ["banChatMember", user, "can't ban members in private chats"],
+      ["unbanChatMember", user, supergroups],
+      [
+        "restrictChatMember",
+        { ...user, permissions: {} },
+        "method is available only in supergroups",
+      ],
+      ["promoteChatMember", user, supergroups],
+      [
+        "setChatAdministratorCustomTitle",
+        { ...user, custom_title: "x" },
+        "method is available only in groups and supergroups",
+      ],
+      [
+        "setChatPermissions",
+        { permissions: {} },
+        "can't change private chat permissions",
+      ],
+      ["createChatInviteLink", {}, invites],
+      ["exportChatInviteLink", {}, invites],
+      ["editChatInviteLink", link, invites],
+      ["revokeChatInviteLink", link, invites],
+      ["approveChatJoinRequest", user, requests],
+      ["declineChatJoinRequest", user, requests],
+      ["setChatTitle", { title: "x" }, "can't change private chat title"],
+      ["setChatTitle", { title: "" }, "title must be non-empty"],
+      [
+        "setChatDescription",
+        { description: "x" },
+        "can't change private chat description",
+      ],
+      ["deleteChatPhoto", {}, "can't change private chat photo"],
+      ["leaveChat", {}, "chat member status can't be changed in private chats"],
+      [
+        "getChatAdministrators",
+        {},
+        "there are no administrators in the private chat",
+      ],
+      ["getChatMember", { user_id: 1 }, "member not found"],
+    ]) {
+      expect(await call(method, params), method).toMatchObject({
+        status: 400,
+        description: `Bad Request: ${reason}`,
+      });
+    }
+    expect(
+      await upload("setChatPhoto", {}, { photo: png(200, 200) }),
+    ).toMatchObject({
+      description: "Bad Request: can't change private chat photo",
+    });
+    expect((await call("getChatMemberCount")).result).toBe(2);
+    for (const user_id of [ann, BOT]) {
+      expect((await call("getChatMember", { user_id })).result).toEqual({
+        user: expect.objectContaining({ id: user_id }),
+        status: "member",
+      });
+    }
+    // A chat the bot does not know is still not found.
+    expect(
+      (await call("banChatMember", { chat_id: 1, ...user })).description,
+    ).toBe("Bad Request: chat not found");
+  });
+
+  it("describes the person in getChat", async () => {
+    const { ann, call } = await privateSetup();
+    expect((await call("getChat")).result).toMatchObject({
+      username: "ann_test",
+      active_usernames: ["ann_test"],
+      can_send_gift: true,
+      accent_color_id: ann % 7,
+      accepted_gift_types: {
+        unlimited_gifts: true,
+        limited_gifts: true,
+        unique_gifts: true,
+        premium_subscription: true,
+        gifts_from_channels: true,
+      },
+    });
+  });
+
+  it("unpins everything when a chat without topics is asked for one", async () => {
+    const { call } = await privateSetup();
+    const { message_id } = (await call("sendMessage", { text: "x" })).result;
+    for (const [method, params] of [
+      ["unpinAllGeneralForumTopicMessages"],
+      ["unpinAllForumTopicMessages", { message_thread_id: 5 }],
+    ]) {
+      await call("pinChatMessage", { message_id });
+      expect((await call("getChat")).result).toHaveProperty("pinned_message");
+      expect((await call(method, params)).result).toBe(true);
+      expect((await call("getChat")).result).not.toHaveProperty(
+        "pinned_message",
+      );
+    }
+  });
+});
